@@ -5,6 +5,10 @@ struct AgentListView: View {
     let store: PaseoWatchStore
     let showPermission: () -> Void
 
+    @State private var showNewAgent = false
+    @State private var createdAgentID: String?
+    @State private var chatDestination: String?
+
     var body: some View {
         List {
             switch store.state {
@@ -53,6 +57,34 @@ struct AgentListView: View {
             }
         }
         .navigationTitle("Agents")
+        .toolbar {
+            if store.isConnected {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        showNewAgent = true
+                    } label: {
+                        Label("New Agent", systemImage: "plus")
+                    }
+                    .labelStyle(.iconOnly)
+                }
+            }
+        }
+        .sheet(isPresented: $showNewAgent, onDismiss: openCreatedAgent) {
+            NavigationStack {
+                NewAgentView(store: store) { agentID in
+                    createdAgentID = agentID
+                    showNewAgent = false
+                }
+            }
+        }
+        .navigationDestination(item: $chatDestination) { id in
+            AgentChatView(store: store, agentID: id, title: store.agents.first { $0.id == id }?.title ?? "Agent")
+        }
+    }
+
+    private func openCreatedAgent() {
+        chatDestination = createdAgentID
+        createdAgentID = nil
     }
 
     private func statusColor(_ status: String) -> Color {

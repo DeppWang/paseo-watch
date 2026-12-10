@@ -53,6 +53,7 @@
 				"000000000000000000000005",
 				"000000000000000000000006",
 				"000000000000000000000007",
+				"000000000000000000000031",
 			);
 			sourceTree = "<group>";
 		};
@@ -95,6 +96,7 @@
 				"00000000000000000000000D",
 				"00000000000000000000000E",
 				"00000000000000000000000F",
+				"000000000000000000000032",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -379,6 +381,7 @@
 			isa = "XCBuildConfiguration";
 			name = "Debug";
 			buildSettings = {
+				ONLY_ACTIVE_ARCH = YES;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				DEBUG_INFORMATION_FORMAT = "dwarf";
 			};
@@ -422,6 +425,16 @@
 				"000000000000000000000017",
 				"00000000000000000000002A",
 			);
+		};
+		000000000000000000000031 = {
+			isa = "PBXFileReference";
+			lastKnownFileType = "sourcecode.swift";
+			path = "NewAgentView.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000032 = {
+			isa = "PBXBuildFile";
+			fileRef = "000000000000000000000031";
 		};
 	};
 	rootObject = "000000000000000000000030";

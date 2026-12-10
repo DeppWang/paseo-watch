@@ -90,7 +90,7 @@ public enum PaseoWireMessages {
     public enum Request: Sendable {
         case fetchAgents(requestID: String)
         case fetchActiveAgents(requestID: String)
-        case fetchWorkspaces(requestID: String)
+        case fetchWorkspaces(requestID: String, limit: Int? = nil)
         case sendAgentMessage(requestID: String, agentID: String, text: String, messageID: String)
         case createAgent(requestID: String, workspaceID: String, initialPrompt: String, config: Object)
         case cancelAgent(requestID: String, agentID: String)
@@ -102,7 +102,7 @@ public enum PaseoWireMessages {
     }
 
     public enum WireError: Error, Equatable {
-        case malformedMessage, invalidTimelineLimit, emptyClientID
+        case malformedMessage, invalidTimelineLimit, invalidWorkspaceLimit, emptyClientID
     }
 
     public static func encodeHello(clientID: String, password: String? = nil) throws -> String {
@@ -132,8 +132,12 @@ public enum PaseoWireMessages {
             (type, requestID) = ("fetch_agents_request", id)
             fields = ["scope": .string("active"), "order": .string("attention"),
                       "page": .object(["limit": .integer(20)]), "subscribe": .object([:])]
-        case .fetchWorkspaces(let id):
+        case .fetchWorkspaces(let id, let limit):
             (type, requestID) = ("fetch_workspaces_request", id)
+            if let limit {
+                guard (1...200).contains(limit) else { throw WireError.invalidWorkspaceLimit }
+                fields["page"] = .object(["limit": .integer(Int64(limit))])
+            }
         case .sendAgentMessage(let id, let agentID, let text, let messageID):
             (type, requestID) = ("send_agent_message_request", id)
             fields = ["agentId": .string(agentID), "text": .string(text), "messageId": .string(messageID)]

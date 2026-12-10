@@ -15,6 +15,11 @@ public final class PaseoWatchStore {
     public private(set) var agents: [AgentSummary] = []
     public private(set) var messages: [TimelinePreview] = []
     public private(set) var permissions: [PermissionRequest] = []
+    public private(set) var workspaces: [WorkspaceSummary] = []
+    public private(set) var isLoadingWorkspaces = false
+    public private(set) var isCreatingAgent = false
+    public private(set) var workspaceError: String?
+    public private(set) var agentCreationError: String?
     public var actionError: String?
 
     public var isConnected: Bool {
@@ -22,10 +27,31 @@ public final class PaseoWatchStore {
         return false
     }
 
+    public var preferredProvider: String {
+        agents.filter { $0.provider?.isEmpty == false }
+            .max { ($0.activityAt ?? .distantPast) < ($1.activityAt ?? .distantPast) }?
+            .provider ?? "codex"
+    }
+
+    private typealias Object = PaseoWireMessages.Object
+
+    private enum WorkspaceRequestKind {
+        case load, create
+    }
+
+    private struct PendingWorkspaceRequest {
+        let kind: WorkspaceRequestKind
+        let waiter: CheckedContinuation<Object?, Never>
+        let sendTask: Task<Void, Never>
+        let timeoutTask: Task<Void, Never>
+    }
+
     @ObservationIgnored private let storage: any HostConfigStorage
     @ObservationIgnored private let factory: any PaseoWatchConnectionFactory
     @ObservationIgnored private let heartbeatInterval: Duration
     @ObservationIgnored private let foregroundProbeTimeout: Duration
+    @ObservationIgnored private let workspaceRequestTimeout: Duration
+    @ObservationIgnored private var workspaceRequests: [String: PendingWorkspaceRequest] = [:]
     @ObservationIgnored private let clientID = UUID().uuidString
     @ObservationIgnored private var host: HostConfig?
     @ObservationIgnored private var connection: (any PaseoWatchConnection)?
@@ -46,12 +72,14 @@ public final class PaseoWatchStore {
         storage: any HostConfigStorage = HostConfigStore(),
         factory: any PaseoWatchConnectionFactory = RelayWatchConnectionFactory(),
         heartbeatInterval: Duration = .seconds(20),
-        foregroundProbeTimeout: Duration = .seconds(5)
+        foregroundProbeTimeout: Duration = .seconds(5),
+        workspaceRequestTimeout: Duration = .seconds(60)
     ) {
         self.storage = storage
         self.factory = factory
         self.heartbeatInterval = heartbeatInterval
         self.foregroundProbeTimeout = foregroundProbeTimeout
+        self.workspaceRequestTimeout = workspaceRequestTimeout
     }
 
     public func becameActive() {
@@ -134,11 +162,68 @@ public final class PaseoWatchStore {
         agentsRequestID = nil
         timelineRequestID = nil
         agents = []
+        workspaces = []
+        for id in Array(workspaceRequests.keys) {
+            finishWorkspaceRequest(id, error: "The Relay connection closed.")
+        }
         permissions = []
         resolvedPermissions = []
         pendingDecisions = []
         resetTimeline()
         state = .unconfigured
+    }
+
+    public func loadWorkspaces() async {
+        guard !isLoadingWorkspaces else { return }
+        workspaceError = nil
+        let id = UUID().uuidString
+        let token = generation
+        guard let payload = await requestWorkspace(.fetchWorkspaces(requestID: id, limit: 20), id: id, kind: .load),
+              generation == token else { return }
+        guard let entries = payload["entries"]?.array else {
+            workspaceError = "The host sent an invalid workspace list."
+            return
+        }
+        var seen = Set<String>()
+        workspaces = entries.compactMap(\.object).compactMap(WorkspaceSummary.init)
+            .filter { seen.insert($0.id).inserted }
+    }
+
+    public func createAgent(workspaceId: String, provider: String, prompt: String) async -> String? {
+        guard !isCreatingAgent else { return nil }
+        agentCreationError = nil
+        let prompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let provider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !provider.isEmpty else {
+            agentCreationError = "Select a provider and enter a task."
+            return nil
+        }
+        guard let workspace = workspaces.first(where: { $0.id == workspaceId }) else {
+            agentCreationError = "Select a workspace from the current host."
+            return nil
+        }
+
+        let id = UUID().uuidString
+        let token = generation
+        // The daemon schema requires cwd even when workspaceId supplies placement.
+        let request = PaseoWireMessages.Request.createAgent(
+            requestID: id, workspaceID: workspaceId, initialPrompt: prompt,
+            config: ["provider": .string(provider), "cwd": .string(workspace.cwd)]
+        )
+        guard let payload = await requestWorkspace(request, id: id, kind: .create),
+              generation == token else { return nil }
+        var snapshot = payload["agent"]?.object ?? [:]
+        guard let agentID = payload["agentId"]?.string ?? snapshot["id"]?.string, !agentID.isEmpty else {
+            agentCreationError = "The host did not return the new agent ID."
+            return nil
+        }
+        // The daemon may stream a newer snapshot before it acknowledges creation.
+        if !agents.contains(where: { $0.id == agentID }) {
+            snapshot["id"] = .string(agentID)
+            if snapshot["provider"] == nil { snapshot["provider"] = .string(provider) }
+            upsert(snapshot, project: ["workspaceName": .string(workspace.name)])
+        }
+        return agentID
     }
 
     public func openTimeline(agentId: String) {
@@ -245,8 +330,25 @@ public final class PaseoWatchStore {
             } else if let agent = payload["agent"]?.object {
                 upsert(agent, project: nil)
             }
+        case .response(.fetchWorkspaces, let payload):
+            if let id = payload["requestId"]?.string, workspaceRequests[id]?.kind == .load {
+                finishWorkspaceRequest(id, payload: payload)
+            }
+        case .response(.agentCreated, let payload):
+            if let id = payload["requestId"]?.string, workspaceRequests[id]?.kind == .create {
+                finishWorkspaceRequest(id, payload: payload)
+            }
+        case .response(.agentCreateFailed, let payload):
+            if let id = payload["requestId"]?.string, workspaceRequests[id]?.kind == .create {
+                finishWorkspaceRequest(id, error: errorMessage(payload, fallback: "Could not create the agent."))
+            }
         case .response(.rpcError, let payload):
-            showActionError(payload, fallback: "The host rejected the request.")
+            let message = errorMessage(payload, fallback: "The host rejected the request.")
+            if let id = payload["requestId"]?.string, workspaceRequests[id] != nil {
+                finishWorkspaceRequest(id, error: message)
+            } else {
+                actionError = message
+            }
         case .agentUpdate(.upsert(let agent, let project)):
             upsert(agent, project: project)
         case .agentUpdate(.remove(let id)):
@@ -332,9 +434,18 @@ public final class PaseoWatchStore {
         let index = agents.firstIndex { $0.id == id }
         let workspace = project?["workspaceName"]?.string ?? project?["projectName"]?.string ??
             index.flatMap { agents[$0].workspace } ?? snapshot["cwd"]?.string?.split(separator: "/").last.map(String.init)
+        let activity = [snapshot["updatedAt"]?.string, snapshot["lastUserMessageAt"]?.string]
+            .compactMap { $0 }
+            .compactMap { timestamp in
+                (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(timestamp)) ??
+                    (try? Date.ISO8601FormatStyle().parse(timestamp))
+            }
+            .max()
         let agent = AgentSummary(
             id: id, title: snapshot["title"]?.string ?? snapshot["provider"]?.string ?? "Agent",
-            status: snapshot["status"]?.string ?? "unknown", workspace: workspace
+            status: snapshot["status"]?.string ?? "unknown", workspace: workspace,
+            provider: snapshot["provider"]?.string ?? index.flatMap { agents[$0].provider },
+            activityAt: activity ?? index.flatMap { agents[$0].activityAt }
         )
         if let index { agents[index] = agent } else { agents.append(agent) }
         if let requests = snapshot["pendingPermissions"]?.array {
@@ -362,6 +473,65 @@ public final class PaseoWatchStore {
         permissions.removeAll { $0.id == id }
     }
 
+    private func requestWorkspace(
+        _ request: PaseoWireMessages.Request, id: String, kind: WorkspaceRequestKind
+    ) async -> Object? {
+        guard !Task.isCancelled else { return nil }
+        guard isConnected, let connection else {
+            setWorkspaceError("Connect to Relay first.", kind: kind)
+            return nil
+        }
+        switch kind {
+        case .load: isLoadingWorkspaces = true
+        case .create: isCreatingAgent = true
+        }
+        let timeout = workspaceRequestTimeout
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { waiter in
+                let sendTask = Task { [weak self] in
+                    guard !Task.isCancelled else { return }
+                    do {
+                        try await connection.send(request)
+                    } catch {
+                        self?.finishWorkspaceRequest(id, error: "Could not send the request.")
+                    }
+                }
+                let timeoutTask = Task { [weak self] in
+                    do { try await Task.sleep(for: timeout) }
+                    catch { return }
+                    let message = kind == .create
+                        ? "The host did not confirm creation. Check the agent list before trying again."
+                        : "The workspace list request timed out. Try again."
+                    self?.finishWorkspaceRequest(id, error: message)
+                }
+                workspaceRequests[id] = PendingWorkspaceRequest(
+                    kind: kind, waiter: waiter, sendTask: sendTask, timeoutTask: timeoutTask
+                )
+            }
+        } onCancel: {
+            Task { @MainActor in self.finishWorkspaceRequest(id) }
+        }
+    }
+
+    private func finishWorkspaceRequest(_ id: String, payload: Object? = nil, error: String? = nil) {
+        guard let pending = workspaceRequests.removeValue(forKey: id) else { return }
+        pending.sendTask.cancel()
+        pending.timeoutTask.cancel()
+        switch pending.kind {
+        case .load: isLoadingWorkspaces = false
+        case .create: isCreatingAgent = false
+        }
+        if let error { setWorkspaceError(error, kind: pending.kind) }
+        pending.waiter.resume(returning: payload)
+    }
+
+    private func setWorkspaceError(_ error: String, kind: WorkspaceRequestKind) {
+        switch kind {
+        case .load: workspaceError = error
+        case .create: agentCreationError = error
+        }
+    }
+
     private func send(_ request: PaseoWireMessages.Request) async -> Bool {
         guard isConnected, let connection else {
             actionError = "Connect to Relay first."
@@ -378,8 +548,12 @@ public final class PaseoWatchStore {
     }
 
     private func showActionError(_ payload: PaseoWireMessages.Object, fallback: String) {
+        actionError = errorMessage(payload, fallback: fallback)
+    }
+
+    private func errorMessage(_ payload: Object, fallback: String) -> String {
         let reason = payload["error"]?.string.map { WatchTimeline.summary($0, limit: 300) }
-        actionError = reason.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+        return reason.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
     }
 
     private func connectionLost(_ message: String, token: UUID) {

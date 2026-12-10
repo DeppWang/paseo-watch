@@ -193,6 +193,188 @@ final class PaseoWatchStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testLoadWorkspacesAndCreateAgentFromMatchingReply() async throws {
+        let (store, transport) = try await connectedStore()
+        defer { store.disconnect() }
+
+        let loading = Task { await store.loadWorkspaces() }
+        let request = try await outbound("fetch_workspaces_request", transport: transport)
+        XCTAssertEqual(request["page"]?.object?["limit"], .integer(20))
+        XCTAssertTrue(store.isLoadingWorkspaces)
+        try await push("fetch_workspaces_response", [
+            "requestId": .string("other"), "entries": .array([]),
+        ], to: transport)
+        try await push("agent_update", [
+            "kind": .string("upsert"), "agent": .object([
+                "id": .string("recent"), "provider": .string("custom"), "updatedAt": .string("2026-01-02T03:04:05.123Z"),
+            ]),
+        ], to: transport)
+        try await push("agent_update", [
+            "kind": .string("upsert"), "agent": .object([
+                "id": .string("older"), "provider": .string("claude"), "updatedAt": .string("2026-01-01T03:04:05Z"),
+            ]),
+        ], to: transport)
+        try await wait { store.agents.count == 2 }
+        XCTAssertEqual(store.preferredProvider, "custom")
+        XCTAssertTrue(store.isLoadingWorkspaces)
+        XCTAssertTrue(store.workspaces.isEmpty)
+
+        try await replyWithWorkspace(request, transport: transport)
+        await loading.value
+        XCTAssertFalse(store.isLoadingWorkspaces)
+        let workspace = try XCTUnwrap(store.workspaces.first)
+        XCTAssertEqual(workspace.name, "Review")
+        XCTAssertEqual(workspace.project, "Sample")
+        XCTAssertEqual(workspace.cwd, "/tmp/sample/review")
+        XCTAssertEqual(workspace.branch, "review")
+
+        let task = Task {
+            await store.createAgent(workspaceId: workspace.id, provider: "custom", prompt: "  Run tests  ")
+        }
+        let creation = try await outbound("create_agent_request", transport: transport)
+        let requestID = try XCTUnwrap(creation["requestId"])
+        XCTAssertTrue(store.isCreatingAgent)
+        XCTAssertEqual(creation["workspaceId"], .string(workspace.id))
+        XCTAssertEqual(creation["initialPrompt"], .string("Run tests"))
+        XCTAssertEqual(creation["config"], .object(["provider": .string("custom"), "cwd": .string(workspace.cwd)]))
+        try await push("status", [
+            "status": .string("agent_create_failed"), "requestId": .string("other"), "error": .string("Unrelated."),
+        ], to: transport)
+        try await push("status", [
+            "status": .string("agent_created"), "requestId": requestID, "agentId": .string("new-agent"),
+            "agent": .object([
+                "id": .string("new-agent"), "title": .string("Run tests"),
+                "provider": .string("custom"), "status": .string("running"),
+            ]),
+        ], to: transport)
+
+        let agentID = await task.value
+        XCTAssertEqual(agentID, "new-agent")
+        XCTAssertEqual(store.agents.first { $0.id == agentID }?.workspace, "Review")
+        XCTAssertEqual(store.agents.first { $0.id == agentID }?.provider, "custom")
+        XCTAssertFalse(store.isCreatingAgent)
+        XCTAssertNil(store.agentCreationError)
+
+        let second = Task {
+            await store.createAgent(workspaceId: workspace.id, provider: "custom", prompt: "Next")
+        }
+        let secondFrame = try await outbound("create_agent_request", transport: transport) {
+            $0["initialPrompt"] == .string("Next")
+        }
+        try await push("agent_update", [
+            "kind": .string("upsert"), "agent": .object([
+                "id": .string("second"), "provider": .string("custom"), "status": .string("running"),
+            ]),
+        ], to: transport)
+        try await push("status", [
+            "status": .string("agent_created"), "requestId": try XCTUnwrap(secondFrame["requestId"]),
+            "agentId": .string("second"), "agent": .object(["id": .string("second"), "status": .string("idle")]),
+        ], to: transport)
+        let secondID = await second.value
+        XCTAssertEqual(secondID, "second")
+        XCTAssertEqual(store.agents.filter { $0.id == secondID }.map(\.status), ["running"])
+    }
+
+    @MainActor
+    func testWorkspaceAndCreationErrorsClearRequestsAndAllowRetry() async throws {
+        let (store, transport) = try await connectedStore()
+        defer { store.disconnect() }
+        let failedLoad = Task { await store.loadWorkspaces() }
+        let failedRequest = try await outbound("fetch_workspaces_request", transport: transport)
+        try await push("rpc_error", [
+            "requestId": try XCTUnwrap(failedRequest["requestId"]), "error": .string("Workspace access denied."),
+        ], to: transport)
+        await failedLoad.value
+        XCTAssertFalse(store.isLoadingWorkspaces)
+        XCTAssertEqual(store.workspaceError, "Workspace access denied.")
+
+        let retry = Task { await store.loadWorkspaces() }
+        let workspaceRequest = try await outbound("fetch_workspaces_request", transport: transport) {
+            $0["requestId"] != failedRequest["requestId"]
+        }
+        try await replyWithWorkspace(workspaceRequest, transport: transport)
+        await retry.value
+        XCTAssertNil(store.workspaceError)
+
+        for type in ["status", "rpc_error"] {
+            let creation = Task {
+                await store.createAgent(workspaceId: "workspace", provider: "codex", prompt: type)
+            }
+            let frame = try await outbound("create_agent_request", transport: transport) {
+                $0["initialPrompt"] == .string(type)
+            }
+            var failure: Wire.Object = [
+                "requestId": try XCTUnwrap(frame["requestId"]), "error": .string("Provider unavailable."),
+            ]
+            if type == "status" { failure["status"] = .string("agent_create_failed") }
+            try await push(type, failure, to: transport)
+            let result = await creation.value
+            XCTAssertNil(result)
+            XCTAssertFalse(store.isCreatingAgent)
+            XCTAssertEqual(store.agentCreationError, "Provider unavailable.")
+        }
+    }
+
+    @MainActor
+    func testCreateTimeoutCancellationAndDisconnectReleaseWaiter() async throws {
+        let (store, transport) = try await connectedStore(workspaceRequestTimeout: .milliseconds(150))
+        defer { store.disconnect() }
+        let loading = Task { await store.loadWorkspaces() }
+        let request = try await outbound("fetch_workspaces_request", transport: transport)
+        try await replyWithWorkspace(request, transport: transport)
+        await loading.value
+
+        for reason in ["timeout", "cancellation", "disconnect"] {
+            let creation = Task {
+                await store.createAgent(workspaceId: "workspace", provider: "codex", prompt: reason)
+            }
+            _ = try await outbound("create_agent_request", transport: transport) {
+                $0["initialPrompt"] == .string(reason)
+            }
+            if reason == "cancellation" { creation.cancel() }
+            if reason == "disconnect" { store.disconnect() }
+            let result = await creation.value
+            XCTAssertNil(result)
+            XCTAssertFalse(store.isCreatingAgent)
+            switch reason {
+            case "timeout": XCTAssertTrue(store.agentCreationError?.contains("did not confirm") == true)
+            case "cancellation": XCTAssertNil(store.agentCreationError)
+            default: XCTAssertEqual(store.agentCreationError, "The Relay connection closed.")
+            }
+        }
+    }
+
+    @MainActor
+    private func connectedStore(
+        workspaceRequestTimeout: Duration = .seconds(3)
+    ) async throws -> (PaseoWatchStore, MockRelay) {
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        let transport = MockRelay(key: key, mode: .storeFlow)
+        let store = PaseoWatchStore(
+            storage: MemoryHosts(), factory: MockConnectionFactory(transport: transport),
+            workspaceRequestTimeout: workspaceRequestTimeout
+        )
+        let publicKey = key.publicKey.rawRepresentation.base64EncodedString().replacingOccurrences(of: "+", with: "%2B")
+        XCTAssertTrue(store.pair(with: "relay://relay.example:443/mini?key=\(publicKey)&security=protected"))
+        _ = try await outbound("hello", transport: transport)
+        try await push("status", ["status": .string("server_info"), "serverId": .string("mini")], to: transport)
+        _ = try await outbound("fetch_agents_request", transport: transport)
+        return (store, transport)
+    }
+
+    @MainActor
+    private func replyWithWorkspace(_ request: Wire.Object, transport: MockRelay) async throws {
+        try await push("fetch_workspaces_response", [
+            "requestId": try XCTUnwrap(request["requestId"]),
+            "entries": .array([.object([
+                "id": .string("workspace"), "name": .string("Review"), "projectDisplayName": .string("Sample"),
+                "workspaceDirectory": .string("/tmp/sample/review"), "projectRootPath": .string("/tmp/sample"),
+                "branch": .string("review"),
+            ])]),
+        ], to: transport)
+    }
+
+    @MainActor
     private func outbound(
         _ type: String, transport: MockRelay, matches: (Wire.Object) -> Bool = { _ in true }
     ) async throws -> Wire.Object {
