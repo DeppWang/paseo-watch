@@ -12,7 +12,17 @@ public final class PaseoWatchStore {
     }
 
     public private(set) var state: ConnectionState = .unconfigured
-    public private(set) var agents: [AgentSummary] = []
+    private var agentEntries: [AgentSummary] = []
+
+    public var agents: [AgentSummary] {
+        let waiting = Set(permissions.map { $0.id.agentID })
+        return agentEntries.sorted { earlier, later in
+            let earlierWaiting = waiting.contains(earlier.id)
+            let laterWaiting = waiting.contains(later.id)
+            if earlierWaiting != laterWaiting { return earlierWaiting }
+            return (earlier.activityAt ?? .distantPast) > (later.activityAt ?? .distantPast)
+        }
+    }
     public private(set) var messages: [TimelinePreview] = []
     public private(set) var permissions: [PermissionRequest] = []
     public private(set) var workspaces: [WorkspaceSummary] = []
@@ -28,19 +38,19 @@ public final class PaseoWatchStore {
     }
 
     public var preferredProvider: String {
-        agents.filter { $0.provider?.isEmpty == false }
+        agentEntries.filter { $0.provider?.isEmpty == false }
             .max { ($0.activityAt ?? .distantPast) < ($1.activityAt ?? .distantPast) }?
             .provider ?? "codex"
     }
 
     private typealias Object = PaseoWireMessages.Object
 
-    private enum WorkspaceRequestKind {
-        case load, create
+    private enum RequestKind {
+        case agents, load, create
     }
 
-    private struct PendingWorkspaceRequest {
-        let kind: WorkspaceRequestKind
+    private struct PendingRequest {
+        let kind: RequestKind
         let waiter: CheckedContinuation<Object?, Never>
         let sendTask: Task<Void, Never>
         let timeoutTask: Task<Void, Never>
@@ -51,7 +61,7 @@ public final class PaseoWatchStore {
     @ObservationIgnored private let heartbeatInterval: Duration
     @ObservationIgnored private let foregroundProbeTimeout: Duration
     @ObservationIgnored private let workspaceRequestTimeout: Duration
-    @ObservationIgnored private var workspaceRequests: [String: PendingWorkspaceRequest] = [:]
+    @ObservationIgnored private var pendingRequests: [String: PendingRequest] = [:]
     @ObservationIgnored private let clientID = UUID().uuidString
     @ObservationIgnored private var host: HostConfig?
     @ObservationIgnored private var connection: (any PaseoWatchConnection)?
@@ -61,6 +71,8 @@ public final class PaseoWatchStore {
     @ObservationIgnored private var timelineTask: Task<Void, Never>?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var agentsRequestID: String?
+    @ObservationIgnored private var isRefreshingAgents = false
+    @ObservationIgnored private var agentChangesDuringFetch: Set<String>?
     @ObservationIgnored private var timelineRequestID: String?
     @ObservationIgnored private var timelineSelection = UUID()
     @ObservationIgnored private var activeAgentID: String?
@@ -160,11 +172,12 @@ public final class PaseoWatchStore {
         if let previous { Task { await previous.close() } }
         host = nil
         agentsRequestID = nil
+        agentChangesDuringFetch = nil
         timelineRequestID = nil
-        agents = []
+        agentEntries = []
         workspaces = []
-        for id in Array(workspaceRequests.keys) {
-            finishWorkspaceRequest(id, error: "The Relay connection closed.")
+        for id in Array(pendingRequests.keys) {
+            finishRequest(id, error: "The Relay connection closed.")
         }
         permissions = []
         resolvedPermissions = []
@@ -173,12 +186,18 @@ public final class PaseoWatchStore {
         state = .unconfigured
     }
 
+    public func refreshAgents() async {
+        guard isConnected, agentsRequestID == nil, !isRefreshingAgents else { return }
+        let id = UUID().uuidString
+        _ = await requestReply(.fetchActiveAgents(requestID: id, subscribe: false), id: id, kind: .agents)
+    }
+
     public func loadWorkspaces() async {
         guard !isLoadingWorkspaces else { return }
         workspaceError = nil
         let id = UUID().uuidString
         let token = generation
-        guard let payload = await requestWorkspace(.fetchWorkspaces(requestID: id, limit: 20), id: id, kind: .load),
+        guard let payload = await requestReply(.fetchWorkspaces(requestID: id, limit: 20), id: id, kind: .load),
               generation == token else { return }
         guard let entries = payload["entries"]?.array else {
             workspaceError = "The host sent an invalid workspace list."
@@ -210,18 +229,11 @@ public final class PaseoWatchStore {
             requestID: id, workspaceID: workspaceId, initialPrompt: prompt,
             config: ["provider": .string(provider), "cwd": .string(workspace.cwd)]
         )
-        guard let payload = await requestWorkspace(request, id: id, kind: .create),
+        guard let payload = await requestReply(request, id: id, kind: .create),
               generation == token else { return nil }
-        var snapshot = payload["agent"]?.object ?? [:]
-        guard let agentID = payload["agentId"]?.string ?? snapshot["id"]?.string, !agentID.isEmpty else {
+        guard let agentID = recordCreatedAgent(payload, workspace: workspace.name, provider: provider) else {
             agentCreationError = "The host did not return the new agent ID."
             return nil
-        }
-        // The daemon may stream a newer snapshot before it acknowledges creation.
-        if !agents.contains(where: { $0.id == agentID }) {
-            snapshot["id"] = .string(agentID)
-            if snapshot["provider"] == nil { snapshot["provider"] = .string(provider) }
-            upsert(snapshot, project: ["workspaceName": .string(workspace.name)])
         }
         return agentID
     }
@@ -302,6 +314,7 @@ public final class PaseoWatchStore {
             startHeartbeat(session, token: token)
             let requestID = UUID().uuidString
             agentsRequestID = requestID
+            agentChangesDuringFetch = []
             try await session.send(.fetchActiveAgents(requestID: requestID))
             if generation == token, activeAgentID != nil { updateTimelineSubscription() }
         case .pong:
@@ -315,10 +328,14 @@ public final class PaseoWatchStore {
             default: "The host rejected this connection."
             }
             fail(message, token: token)
-        case .response(.fetchAgents, let payload) where payload["requestId"]?.string == agentsRequestID:
-            agentsRequestID = nil
-            for entry in (payload["entries"]?.array ?? []).compactMap(\.object) {
-                if let agent = entry["agent"]?.object { upsert(agent, project: entry["project"]?.object) }
+        case .response(.fetchAgents, let payload):
+            guard let id = payload["requestId"]?.string else { break }
+            if id == agentsRequestID {
+                agentsRequestID = nil
+                mergeAgentList(payload)
+            } else if pendingRequests[id]?.kind == .agents {
+                mergeAgentList(payload)
+                finishRequest(id, payload: payload)
             }
         case .response(.sendAgentMessage, let payload):
             if payload["accepted"] == .bool(false) || payload["error"]?.string != nil {
@@ -331,28 +348,35 @@ public final class PaseoWatchStore {
                 upsert(agent, project: nil)
             }
         case .response(.fetchWorkspaces, let payload):
-            if let id = payload["requestId"]?.string, workspaceRequests[id]?.kind == .load {
-                finishWorkspaceRequest(id, payload: payload)
+            if let id = payload["requestId"]?.string, pendingRequests[id]?.kind == .load {
+                finishRequest(id, payload: payload)
             }
         case .response(.agentCreated, let payload):
-            if let id = payload["requestId"]?.string, workspaceRequests[id]?.kind == .create {
-                finishWorkspaceRequest(id, payload: payload)
+            if let id = payload["requestId"]?.string, pendingRequests[id]?.kind == .create {
+                finishRequest(id, payload: payload)
+            } else {
+                _ = recordCreatedAgent(payload)
             }
         case .response(.agentCreateFailed, let payload):
-            if let id = payload["requestId"]?.string, workspaceRequests[id]?.kind == .create {
-                finishWorkspaceRequest(id, error: errorMessage(payload, fallback: "Could not create the agent."))
+            if let id = payload["requestId"]?.string, pendingRequests[id]?.kind == .create {
+                finishRequest(id, error: errorMessage(payload, fallback: "Could not create the agent."))
             }
         case .response(.rpcError, let payload):
             let message = errorMessage(payload, fallback: "The host rejected the request.")
-            if let id = payload["requestId"]?.string, workspaceRequests[id] != nil {
-                finishWorkspaceRequest(id, error: message)
+            if let id = payload["requestId"]?.string, pendingRequests[id] != nil {
+                finishRequest(id, error: message)
             } else {
+                if let id = payload["requestId"]?.string, id == agentsRequestID {
+                    agentsRequestID = nil
+                    agentChangesDuringFetch = nil
+                }
                 actionError = message
             }
         case .agentUpdate(.upsert(let agent, let project)):
             upsert(agent, project: project)
         case .agentUpdate(.remove(let id)):
-            agents.removeAll { $0.id == id }
+            agentChangesDuringFetch?.insert(id)
+            agentEntries.removeAll { $0.id == id }
             permissions.removeAll { $0.id.agentID == id }
         case .response(.fetchTimeline, let payload)
             where activeAgentID != nil && payload["agentId"]?.string == activeAgentID &&
@@ -429,25 +453,55 @@ public final class PaseoWatchStore {
         messages = []
     }
 
-    private func upsert(_ snapshot: PaseoWireMessages.Object, project: PaseoWireMessages.Object?) {
+    private func mergeAgentList(_ payload: Object) {
+        let changed = agentChangesDuringFetch ?? []
+        agentChangesDuringFetch = nil
+        for entry in (payload["entries"]?.array ?? []).compactMap(\.object) {
+            guard let snapshot = entry["agent"]?.object,
+                  let id = snapshot["id"]?.string, !changed.contains(id) else { continue }
+            upsert(snapshot, project: entry["project"]?.object, fromList: true)
+        }
+    }
+
+    private func recordCreatedAgent(_ payload: Object, workspace: String? = nil, provider: String? = nil) -> String? {
+        var snapshot = payload["agent"]?.object ?? [:]
+        guard let id = payload["agentId"]?.string ?? snapshot["id"]?.string, !id.isEmpty else { return nil }
+        // The daemon may stream a newer snapshot before it acknowledges creation.
+        if !agentEntries.contains(where: { $0.id == id }) {
+            snapshot["id"] = .string(id)
+            if snapshot["provider"] == nil, let provider { snapshot["provider"] = .string(provider) }
+            let project = workspace.map { ["workspaceName": PaseoWireMessages.Value.string($0)] }
+            upsert(snapshot, project: project, defaultActivity: Date())
+        }
+        return id
+    }
+
+    private func upsert(
+        _ snapshot: Object, project: Object?, fromList: Bool = false, defaultActivity: Date? = nil
+    ) {
         guard let id = snapshot["id"]?.string else { return }
-        let index = agents.firstIndex { $0.id == id }
+        let index = agentEntries.firstIndex { $0.id == id }
+        let previous = index.map { agentEntries[$0] }
         let workspace = project?["workspaceName"]?.string ?? project?["projectName"]?.string ??
-            index.flatMap { agents[$0].workspace } ?? snapshot["cwd"]?.string?.split(separator: "/").last.map(String.init)
-        let activity = [snapshot["updatedAt"]?.string, snapshot["lastUserMessageAt"]?.string]
+            previous?.workspace ?? snapshot["cwd"]?.string?.split(separator: "/").last.map(String.init)
+        let activity = ["updatedAt", "lastUserMessageAt", "createdAt"].map { snapshot[$0]?.string }
             .compactMap { $0 }
             .compactMap { timestamp in
                 (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(timestamp)) ??
                     (try? Date.ISO8601FormatStyle().parse(timestamp))
             }
             .max()
+        if fromList, let activity, let previousActivity = previous?.activityAt, activity < previousActivity {
+            return
+        }
+        if !fromList { agentChangesDuringFetch?.insert(id) }
         let agent = AgentSummary(
             id: id, title: snapshot["title"]?.string ?? snapshot["provider"]?.string ?? "Agent",
             status: snapshot["status"]?.string ?? "unknown", workspace: workspace,
-            provider: snapshot["provider"]?.string ?? index.flatMap { agents[$0].provider },
-            activityAt: activity ?? index.flatMap { agents[$0].activityAt }
+            provider: snapshot["provider"]?.string ?? previous?.provider,
+            activityAt: activity ?? previous?.activityAt ?? defaultActivity
         )
-        if let index { agents[index] = agent } else { agents.append(agent) }
+        if let index { agentEntries[index] = agent } else { agentEntries.append(agent) }
         if let requests = snapshot["pendingPermissions"]?.array {
             let values = requests.compactMap(\.object)
             let ids = Set(values.compactMap { $0["id"]?.string })
@@ -473,15 +527,18 @@ public final class PaseoWatchStore {
         permissions.removeAll { $0.id == id }
     }
 
-    private func requestWorkspace(
-        _ request: PaseoWireMessages.Request, id: String, kind: WorkspaceRequestKind
+    private func requestReply(
+        _ request: PaseoWireMessages.Request, id: String, kind: RequestKind
     ) async -> Object? {
         guard !Task.isCancelled else { return nil }
         guard isConnected, let connection else {
-            setWorkspaceError("Connect to Relay first.", kind: kind)
+            setRequestError("Connect to Relay first.", kind: kind)
             return nil
         }
         switch kind {
+        case .agents:
+            isRefreshingAgents = true
+            agentChangesDuringFetch = []
         case .load: isLoadingWorkspaces = true
         case .create: isCreatingAgent = true
         }
@@ -493,40 +550,46 @@ public final class PaseoWatchStore {
                     do {
                         try await connection.send(request)
                     } catch {
-                        self?.finishWorkspaceRequest(id, error: "Could not send the request.")
+                        self?.finishRequest(id, error: "Could not send the request.")
                     }
                 }
                 let timeoutTask = Task { [weak self] in
                     do { try await Task.sleep(for: timeout) }
                     catch { return }
-                    let message = kind == .create
-                        ? "The host did not confirm creation. Check the agent list before trying again."
-                        : "The workspace list request timed out. Try again."
-                    self?.finishWorkspaceRequest(id, error: message)
+                    let message = switch kind {
+                    case .agents: "The agent list request timed out. Try again."
+                    case .load: "The workspace list request timed out. Try again."
+                    case .create: "The host did not confirm creation. Check the agent list before trying again."
+                    }
+                    self?.finishRequest(id, error: message)
                 }
-                workspaceRequests[id] = PendingWorkspaceRequest(
+                pendingRequests[id] = PendingRequest(
                     kind: kind, waiter: waiter, sendTask: sendTask, timeoutTask: timeoutTask
                 )
             }
         } onCancel: {
-            Task { @MainActor in self.finishWorkspaceRequest(id) }
+            Task { @MainActor in self.finishRequest(id) }
         }
     }
 
-    private func finishWorkspaceRequest(_ id: String, payload: Object? = nil, error: String? = nil) {
-        guard let pending = workspaceRequests.removeValue(forKey: id) else { return }
+    private func finishRequest(_ id: String, payload: Object? = nil, error: String? = nil) {
+        guard let pending = pendingRequests.removeValue(forKey: id) else { return }
         pending.sendTask.cancel()
         pending.timeoutTask.cancel()
         switch pending.kind {
+        case .agents:
+            isRefreshingAgents = false
+            agentChangesDuringFetch = nil
         case .load: isLoadingWorkspaces = false
         case .create: isCreatingAgent = false
         }
-        if let error { setWorkspaceError(error, kind: pending.kind) }
+        if let error { setRequestError(error, kind: pending.kind) }
         pending.waiter.resume(returning: payload)
     }
 
-    private func setWorkspaceError(_ error: String, kind: WorkspaceRequestKind) {
+    private func setRequestError(_ error: String, kind: RequestKind) {
         switch kind {
+        case .agents: actionError = error
         case .load: workspaceError = error
         case .create: agentCreationError = error
         }

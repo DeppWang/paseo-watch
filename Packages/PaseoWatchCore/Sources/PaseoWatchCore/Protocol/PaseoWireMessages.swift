@@ -89,7 +89,7 @@ public enum PaseoWireMessages {
 
     public enum Request: Sendable {
         case fetchAgents(requestID: String)
-        case fetchActiveAgents(requestID: String)
+        case fetchActiveAgents(requestID: String, subscribe: Bool = true)
         case fetchWorkspaces(requestID: String, limit: Int? = nil)
         case sendAgentMessage(requestID: String, agentID: String, text: String, messageID: String)
         case createAgent(requestID: String, workspaceID: String, initialPrompt: String, config: Object)
@@ -128,10 +128,11 @@ public enum PaseoWireMessages {
         switch request {
         case .fetchAgents(let id):
             (type, requestID) = ("fetch_agents_request", id)
-        case .fetchActiveAgents(let id):
+        case .fetchActiveAgents(let id, let subscribe):
             (type, requestID) = ("fetch_agents_request", id)
-            fields = ["scope": .string("active"), "order": .string("attention"),
-                      "page": .object(["limit": .integer(20)]), "subscribe": .object([:])]
+            fields = ["scope": .string("active"), "order": .string("updated_at"),
+                      "page": .object(["limit": .integer(100)])]
+            if subscribe { fields["subscribe"] = .object([:]) }
         case .fetchWorkspaces(let id, let limit):
             (type, requestID) = ("fetch_workspaces_request", id)
             if let limit {

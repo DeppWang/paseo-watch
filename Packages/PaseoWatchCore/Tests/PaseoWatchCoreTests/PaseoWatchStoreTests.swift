@@ -37,8 +37,8 @@ final class PaseoWatchStoreTests: XCTestCase {
         let fetch = try await outbound("fetch_agents_request", transport: transport)
         XCTAssertEqual(store.state, .connected(serverId: "mini"))
         XCTAssertEqual(fetch["scope"], .string("active"))
-        XCTAssertEqual(fetch["order"], .string("attention"))
-        XCTAssertEqual(fetch["page"]?.object?["limit"], .integer(20))
+        XCTAssertEqual(fetch["order"], .string("updated_at"))
+        XCTAssertEqual(fetch["page"]?.object?["limit"], .integer(100))
         XCTAssertEqual(fetch["subscribe"], .object([:]))
         let agentID = "a"
         let firstAgent: Wire.Object = [
@@ -342,6 +342,90 @@ final class PaseoWatchStoreTests: XCTestCase {
             default: XCTAssertEqual(store.agentCreationError, "The Relay connection closed.")
             }
         }
+    }
+
+    @MainActor
+    func testNewAgentsSurfaceAtTopAfterSnapshotThroughLiveUpdateAndCreationReceipt() async throws {
+        let (store, transport) = try await connectedStore()
+        defer { store.disconnect() }
+        let request = try await outbound("fetch_agents_request", transport: transport)
+        let entries: [Wire.Value] = (1...20).map { index in
+            .object(["agent": .object([
+                "id": .string("old-\(index)"),
+                "updatedAt": .string("2026-01-01T00:00:00Z"),
+            ])])
+        }
+        try await push("fetch_agents_response", [
+            "requestId": try XCTUnwrap(request["requestId"]), "entries": .array(entries),
+        ], to: transport)
+        try await wait { store.agents.count == 20 }
+
+        try await push("agent_update", [
+            "kind": .string("upsert"), "agent": .object([
+                "id": .string("live"), "updatedAt": .string("2026-12-10T07:34:24.842Z"),
+            ]),
+        ], to: transport)
+        try await wait { store.agents.count == 21 }
+        XCTAssertEqual(store.agents.first?.id, "live")
+
+        try await push("status", [
+            "status": .string("agent_created"), "requestId": .string("expired-request"), "agentId": .string("created"),
+            "agent": .object(["id": .string("created"), "createdAt": .string("2026-12-10T07:34:24.843Z")]),
+        ], to: transport)
+        try await push("agent_update", ["kind": .string("remove"), "agentId": .string("old-20")], to: transport)
+        try await wait { !store.agents.contains { $0.id == "old-20" } }
+        XCTAssertEqual(store.agents.first?.id, "created")
+        let createdAt = try XCTUnwrap(store.agents.first?.activityAt)
+        let liveAt = try XCTUnwrap(store.agents.first { $0.id == "live" }?.activityAt)
+        let oldAt = try XCTUnwrap(store.agents.first { $0.id == "old-1" }?.activityAt)
+        XCTAssertEqual(createdAt.timeIntervalSince(liveAt), 0.001, accuracy: 0.00001)
+        XCTAssertLessThan(oldAt, liveAt)
+        try await push("agent_update", [
+            "kind": .string("upsert"), "agent": .object([
+                "id": .string("old-1"), "updatedAt": .string("2026-01-01T00:00:00Z"),
+                "pendingPermissions": .array([.object(["id": .string("approve"), "name": .string("Tool")])]),
+            ]),
+        ], to: transport)
+        try await wait { store.agents.first?.id == "old-1" }
+        try await push("agent_permission_resolved", [
+            "agentId": .string("old-1"), "requestId": .string("approve"),
+        ], to: transport)
+        try await wait { store.agents.first?.id == "created" }
+    }
+
+    @MainActor
+    func testAgentRefreshKeepsNewerLiveUpdatesAndDoesNotResubscribe() async throws {
+        let (store, transport) = try await connectedStore()
+        defer { store.disconnect() }
+        let initial = try await outbound("fetch_agents_request", transport: transport)
+        let oldAgent: Wire.Object = [
+            "id": .string("a"), "title": .string("Old"), "updatedAt": .string("2026-12-10T07:34:24.840Z"),
+        ]
+        let removed: Wire.Object = ["id": .string("b"), "title": .string("Removed")]
+        let entries: [Wire.Value] = [.object(["agent": .object(oldAgent)]), .object(["agent": .object(removed)])]
+        try await push("fetch_agents_response", [
+            "requestId": try XCTUnwrap(initial["requestId"]), "entries": .array(entries),
+        ], to: transport)
+        try await wait { store.agents.count == 2 }
+        let refreshing = Task { await store.refreshAgents() }
+        let request = try await outbound("fetch_agents_request", transport: transport) {
+            $0["requestId"] != initial["requestId"]
+        }
+        XCTAssertEqual(request["page"]?.object?["limit"], .integer(100))
+        XCTAssertEqual(request["order"], .string("updated_at"))
+        XCTAssertNil(request["subscribe"])
+        var newAgent = oldAgent
+        newAgent["title"] = .string("Live")
+        newAgent["updatedAt"] = .string("2026-12-10T07:34:24.842Z")
+        try await push("agent_update", [
+            "kind": .string("upsert"), "agent": .object(newAgent),
+        ], to: transport)
+        try await push("agent_update", ["kind": .string("remove"), "agentId": .string("b")], to: transport)
+        try await push("fetch_agents_response", [
+            "requestId": try XCTUnwrap(request["requestId"]), "entries": .array(entries),
+        ], to: transport)
+        await refreshing.value
+        XCTAssertEqual(store.agents.map(\.title), ["Live"])
     }
 
     @MainActor

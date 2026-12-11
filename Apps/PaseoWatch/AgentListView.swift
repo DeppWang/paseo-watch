@@ -56,6 +56,7 @@ struct AgentListView: View {
                 }
             }
         }
+        .refreshable { await store.refreshAgents() }
         .navigationTitle("Agents")
         .toolbar {
             if store.isConnected {
