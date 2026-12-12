@@ -4,10 +4,8 @@ import SwiftUI
 struct AgentListView: View {
     let store: PaseoWatchStore
     let showPermission: () -> Void
-
-    @State private var showNewAgent = false
-    @State private var createdAgentID: String?
-    @State private var chatDestination: String?
+    let showNewAgent: () -> Void
+    @Binding var chatDestination: String?
 
     var body: some View {
         List {
@@ -27,6 +25,18 @@ struct AgentListView: View {
             }
             .font(.caption2)
 
+            if !store.permissions.isEmpty {
+                Button(action: showPermission) {
+                    Label("待审批 (\(store.permissions.count))", systemImage: "hand.raised.fill")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 3)
+                }
+                .listRowBackground(Color.orange.opacity(0.19))
+                .accessibilityHint("打开下一项审批")
+            }
+
             switch store.state {
             case .unconfigured:
                 Text("Set PASEO_WATCH_GATEWAY_URL and PASEO_WATCH_GATEWAY_TOKEN in your local Xcode scheme.")
@@ -35,14 +45,6 @@ struct AgentListView: View {
                 Text(message).font(.footnote)
             case .connecting, .connected:
                 EmptyView()
-            }
-
-            if let request = store.permissions.first {
-                Button(action: showPermission) {
-                    Label(request.title, systemImage: "hand.raised.fill")
-                        .foregroundStyle(.orange)
-                }
-                .accessibilityHint("Review the next permission request.")
             }
 
             ForEach(store.agents) { agent in
@@ -76,31 +78,16 @@ struct AgentListView: View {
         .toolbar {
             if store.isConnected {
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        showNewAgent = true
-                    } label: {
+                    Button(action: showNewAgent) {
                         Label("New Agent", systemImage: "plus")
                     }
                     .labelStyle(.iconOnly)
                 }
             }
         }
-        .sheet(isPresented: $showNewAgent, onDismiss: openCreatedAgent) {
-            NavigationStack {
-                NewAgentView(store: store) { agentID in
-                    createdAgentID = agentID
-                    showNewAgent = false
-                }
-            }
-        }
         .navigationDestination(item: $chatDestination) { id in
             AgentChatView(store: store, agentID: id, title: store.agents.first { $0.id == id }?.title ?? "Agent")
         }
-    }
-
-    private func openCreatedAgent() {
-        chatDestination = createdAgentID
-        createdAgentID = nil
     }
 
     private var connectionLabel: String {

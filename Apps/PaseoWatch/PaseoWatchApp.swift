@@ -5,23 +5,54 @@ import SwiftUI
 struct PaseoWatchApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var store = PaseoWatchStore()
-    @State private var showPermission = false
+    @State private var sheet: PresentedSheet?
+    @State private var deferredPermission = false
+    @State private var createdAgentID: String?
+    @State private var chatDestination: String?
+
+    private enum PresentedSheet: String, Identifiable {
+        case permission, newAgent
+        var id: Self { self }
+    }
 
     var body: some Scene {
         WindowGroup {
             NavigationStack {
-                AgentListView(store: store) { showPermission = true }
+                AgentListView(
+                    store: store,
+                    showPermission: { if !store.permissions.isEmpty { sheet = .permission } },
+                    showNewAgent: { sheet = .newAgent },
+                    chatDestination: $chatDestination
+                )
             }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 if phase == .active { store.becameActive() }
+                else { store.becameInactive() }
             }
-            .onChange(of: store.permissions.first?.id) { _, id in
-                showPermission = id != nil
+            .onChange(of: store.permissions.first?.id, initial: true) { _, id in
+                if id == nil {
+                    deferredPermission = false
+                    if sheet == .permission { sheet = nil }
+                } else if sheet == .newAgent {
+                    deferredPermission = true
+                } else if sheet == nil {
+                    sheet = .permission
+                }
             }
-            .sheet(isPresented: $showPermission) {
-                if let request = store.permissions.first {
-                    PermissionSheetView(store: store, request: request)
-                        .id(request.id)
+            .sheet(item: $sheet, onDismiss: sheetDidDismiss) { presented in
+                switch presented {
+                case .permission:
+                    if let request = store.permissions.first {
+                        PermissionSheetView(store: store, request: request)
+                            .id(request.id)
+                    }
+                case .newAgent:
+                    NavigationStack {
+                        NewAgentView(store: store) { agentID in
+                            createdAgentID = agentID
+                            sheet = nil
+                        }
+                    }
                 }
             }
             .alert("Paseo", isPresented: Binding(
@@ -32,6 +63,17 @@ struct PaseoWatchApp: App {
             } message: {
                 Text(store.actionError ?? "")
             }
+        }
+    }
+
+    private func sheetDidDismiss() {
+        if let id = createdAgentID {
+            chatDestination = id
+            createdAgentID = nil
+        }
+        if deferredPermission {
+            deferredPermission = false
+            if !store.permissions.isEmpty { sheet = .permission }
         }
     }
 }

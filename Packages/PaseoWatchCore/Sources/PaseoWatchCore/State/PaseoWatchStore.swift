@@ -31,6 +31,8 @@ public final class PaseoWatchStore {
     @ObservationIgnored private var gateway: (any GatewayClient)?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var snapshotTask: Task<Void, Never>?
+    @ObservationIgnored private let snapshotInterval: Duration
+    @ObservationIgnored private var isForeground = false
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var timelineTask: Task<Void, Never>?
     @ObservationIgnored private var timelineSelection = UUID()
@@ -43,10 +45,12 @@ public final class PaseoWatchStore {
 
     public init(
         gatewayStorage: any GatewayConfigurationStorage = GatewayConfigStore(),
-        gatewayFactory: @escaping @Sendable (GatewayConfig) -> any GatewayClient = { GatewayHTTPClient(config: $0) }
+        gatewayFactory: @escaping @Sendable (GatewayConfig) -> any GatewayClient = { GatewayHTTPClient(config: $0) },
+        snapshotInterval: Duration = .seconds(4)
     ) {
         storage = gatewayStorage
         factory = gatewayFactory
+        self.snapshotInterval = snapshotInterval
     }
 
     public var isConnected: Bool {
@@ -68,8 +72,25 @@ public final class PaseoWatchStore {
     }
 
     public func becameActive() {
-        if gateway == nil { reconnect() }
-        else { startSnapshot() }
+        isForeground = true
+        if gateway == nil {
+            reconnect()
+        } else {
+            startSnapshot()
+            schedulePolling()
+            if activeAgentID != nil { startTimeline() }
+        }
+    }
+
+    public func becameInactive() {
+        isForeground = false
+        pollTask?.cancel()
+        snapshotTask?.cancel()
+        timelineTask?.cancel()
+        pollTask = nil
+        snapshotTask = nil
+        timelineTask = nil
+        timelineSelection = UUID()
     }
 
     public func reconnect() {
@@ -79,6 +100,7 @@ public final class PaseoWatchStore {
             gateway = factory(config)
             state = .connecting
             startSnapshot()
+            schedulePolling()
         } catch {
             state = .failed(message: "Could not load or save HTTPS Gateway settings.")
         }
@@ -322,7 +344,7 @@ public final class PaseoWatchStore {
     }
 
     private func startSnapshot() {
-        guard snapshotTask == nil, let gateway else { return }
+        guard isForeground, snapshotTask == nil, let gateway else { return }
         let token = generation
         archivedDuringSnapshot = []
         snapshotTask = Task { [weak self] in
@@ -365,22 +387,20 @@ public final class PaseoWatchStore {
             )
         }
         state = .connected(serverId: serverID)
-        schedulePolling()
         if let id = activeAgentID, timelineTask == nil,
            reopening || entries.contains(where: { $0.id == id && $0.isRunning }) { startTimeline() }
     }
 
     private func schedulePolling() {
-        guard pollTask == nil, entries.contains(where: \.isRunning) else { return }
+        guard isForeground, pollTask == nil, gateway != nil else { return }
         let token = generation
+        let interval = snapshotInterval
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(5)) } catch { break }
-                guard let self, self.generation == token, self.isConnected,
-                      self.entries.contains(where: \.isRunning) else { break }
-                await self.refreshAgents()
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard let self, !Task.isCancelled, self.generation == token, self.isForeground else { return }
+                self.startSnapshot()
             }
-            if self?.generation == token { self?.pollTask = nil }
         }
     }
 
@@ -388,7 +408,7 @@ public final class PaseoWatchStore {
         timelineTask?.cancel()
         timelineTask = nil
         timelineSelection = UUID()
-        guard let id = activeAgentID, let gateway, isConnected else { return }
+        guard isForeground, let id = activeAgentID, let gateway, isConnected else { return }
         let token = generation
         let selection = timelineSelection
         timelineTask = Task { [weak self] in

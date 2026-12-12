@@ -125,6 +125,34 @@ final class GatewayTests: XCTestCase {
     }
 
     @MainActor
+    func testIdleForegroundDiscoversRemotePermission() async throws {
+        let url = try XCTUnwrap(URL(string: "https://gateway.example"))
+        let config = try GatewayConfig(baseURL: url, token: "test-token-idle-permission")
+        let mock = GatewayMock()
+        await mock.setPending(false)
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                    snapshotInterval: .milliseconds(25))
+        defer { store.disconnect() }
+        store.becameActive()
+        try await wait { store.isConnected }
+        XCTAssertTrue(store.permissions.isEmpty)
+        XCTAssertFalse(store.agents.contains(where: \.isRunning))
+        await mock.setPending(true)
+        try await wait { store.permissions.first?.id.requestID == "p" }
+
+        store.becameInactive()
+        let operationsBefore = await mock.operations
+        await mock.setPending(false)
+        try await Task.sleep(for: .milliseconds(100))
+        let operationsAfter = await mock.operations
+        XCTAssertEqual(operationsAfter, operationsBefore)
+        XCTAssertFalse(store.permissions.isEmpty)
+
+        store.becameActive()
+        try await wait { store.permissions.isEmpty }
+    }
+
+    @MainActor
     private func wait(_ condition: () -> Bool) async throws {
         for _ in 0..<100 {
             if condition() { return }
@@ -145,6 +173,8 @@ private actor GatewayMock: GatewayClient {
     var pending = true
     var archived = false
     var requestedCursor: TimelineCursor?
+
+    func setPending(_ pending: Bool) { self.pending = pending }
 
     func request(_ operation: GatewayRequest) async throws -> Object {
         switch operation {
