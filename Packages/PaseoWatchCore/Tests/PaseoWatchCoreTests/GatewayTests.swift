@@ -131,7 +131,7 @@ final class GatewayTests: XCTestCase {
         let mock = GatewayMock()
         await mock.setPending(false)
         let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
-                                    snapshotInterval: .milliseconds(25))
+                                    idleSnapshotInterval: .milliseconds(25))
         defer { store.disconnect() }
         store.becameActive()
         try await wait { store.isConnected }
@@ -153,6 +153,141 @@ final class GatewayTests: XCTestCase {
     }
 
     @MainActor
+    func testHTTPNotModifiedBypassesJSONDecoding() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                       token: "test-token-conditional-http")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ConditionalProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = GatewayHTTPClient(config: config, session: session)
+        guard case .modified(_, let etag) = try await client.fetchSnapshot() else {
+            return XCTFail("Expected a new snapshot")
+        }
+        XCTAssertEqual(etag, ConditionalProtocol.etag)
+        guard case .notModified = try await client.fetchTimeline(agentId: "a", ifNoneMatch: etag) else {
+            return XCTFail("Expected 304 without a timeline body")
+        }
+    }
+
+    @MainActor
+    func testChatUsesTimelineOnlyAndPausesWhenScreenDims() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                       token: "test-token-chat-polling")
+        let mock = GatewayMock()
+        await mock.setPending(false)
+        await mock.setTimelineStatus("running")
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                    idleSnapshotInterval: .milliseconds(25), timelineInterval: .milliseconds(25))
+        defer { store.disconnect() }
+        store.becameActive()
+        try await wait { store.isConnected }
+        store.openTimeline(agentId: "a")
+        try await wait { store.messages.count == 2 && store.agents.first?.isRunning == true }
+        let snapshots = await mock.operations.filter { $0 == "snapshot" }.count
+        await mock.setPending(true)
+        try await wait { store.permissions.count == 1 }
+        try await Task.sleep(for: .milliseconds(70))
+        let duringChat = await mock.operations
+        XCTAssertEqual(duringChat.filter { $0 == "snapshot" }.count, snapshots)
+        XCTAssertTrue(duringChat.contains("304"))
+        XCTAssertEqual(store.messages.count, 2)
+        XCTAssertEqual(store.permissions.first?.id.requestID, "p")
+
+        store.becameInactive()
+        let paused = await mock.operations
+        await mock.setTimelineStatus("idle")
+        await mock.setPending(false)
+        try await Task.sleep(for: .milliseconds(80))
+        let asleep = await mock.operations
+        XCTAssertEqual(asleep, paused)
+        store.becameActive()
+        try await wait { store.permissions.isEmpty && store.agents.first?.isRunning == false }
+        let idleChat = await mock.operations
+        try await Task.sleep(for: .milliseconds(80))
+        let stillIdle = await mock.operations
+        XCTAssertEqual(stillIdle, idleChat)
+        store.closeTimeline(agentId: "a")
+        await store.refreshAgents()
+        let backOnList = await mock.operations
+        XCTAssertGreaterThan(backOnList.filter { $0 == "snapshot" }.count, snapshots)
+    }
+
+    @MainActor
+    func testUnreadCompletionClearsOnOpenAndArchiveAndSkipsOpenChat() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                       token: "test-token-unread-completion")
+        let mock = GatewayMock()
+        let suite = "PaseoWatchTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                    timelineInterval: .milliseconds(25), preferences: defaults)
+        defer {
+            store.disconnect()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        await mock.setSnapshotStatus("running")
+        store.becameActive()
+        try await wait { store.agents.first?.isRunning == true }
+        XCTAssertFalse(store.isUnreadCompleted("a"))
+        await mock.setSnapshotStatus("idle")
+        await store.refreshAgents()
+        XCTAssertTrue(store.isUnreadCompleted("a"))
+
+        await mock.setTimelineStatus("running")
+        store.openTimeline(agentId: "a")
+        XCTAssertFalse(store.isUnreadCompleted("a"))
+        try await wait { store.agents.first?.isRunning == true }
+        await mock.setTimelineStatus("idle")
+        try await wait { store.agents.first?.isRunning == false }
+        XCTAssertFalse(store.isUnreadCompleted("a"))
+        store.closeTimeline(agentId: "a")
+        await store.refreshAgents()
+        XCTAssertFalse(store.isUnreadCompleted("a"))
+
+        await mock.setSnapshotStatus("running")
+        await store.refreshAgents()
+        await mock.setSnapshotStatus("idle")
+        await store.refreshAgents()
+        XCTAssertTrue(store.isUnreadCompleted("a"))
+        let archived = await store.archiveAgent(agentId: "a")
+        XCTAssertTrue(archived)
+        XCTAssertFalse(store.isUnreadCompleted("a"))
+        XCTAssertTrue(store.agents.isEmpty)
+    }
+
+    @MainActor
+    func testUnreadCompletionSurvivesRestartForPreviouslySeenAgent() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                       token: "test-token-unread-restart")
+        let mock = GatewayMock()
+        let suite = "PaseoWatchTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                    preferences: defaults)
+        await mock.setSnapshotStatus("idle", updatedAt: "2026-01-01T12:00:00.123Z")
+        first.becameActive()
+        try await wait { first.isConnected }
+        XCTAssertFalse(first.isUnreadCompleted("a"))
+        first.openTimeline(agentId: "a")
+        first.disconnect()
+
+        await mock.setSnapshotStatus("idle", updatedAt: Date.now.addingTimeInterval(60).ISO8601Format())
+        let restarted = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                        preferences: defaults)
+        defer { restarted.disconnect() }
+        restarted.becameActive()
+        try await wait { restarted.isConnected }
+        XCTAssertTrue(restarted.isUnreadCompleted("a"))
+        restarted.openTimeline(agentId: "a")
+        XCTAssertFalse(restarted.isUnreadCompleted("a"))
+        restarted.closeTimeline(agentId: "a")
+        await restarted.refreshAgents()
+        XCTAssertFalse(restarted.isUnreadCompleted("a"))
+    }
+
+    @MainActor
     private func wait(_ condition: () -> Bool) async throws {
         for _ in 0..<100 {
             if condition() { return }
@@ -171,6 +306,33 @@ private actor GatewayMock: GatewayClient {
     typealias Object = PaseoWireMessages.Object
     var operations: [String] = []
     var pending = true
+    var timelineStatus = "idle"
+    var snapshotStatus = "idle"
+    var updatedAt: String?
+
+    func setSnapshotStatus(_ status: String, updatedAt: String? = nil) {
+        snapshotStatus = status
+        self.updatedAt = updatedAt
+    }
+
+    func setTimelineStatus(_ status: String) { timelineStatus = status }
+
+    func conditionalRequest(_ operation: GatewayRequest, ifNoneMatch: String?) async throws
+        -> GatewayConditionalResponse<Object> {
+        let result = try await request(operation)
+        let etag = "mock-\(pending)-\(timelineStatus)-\(snapshotStatus)-\(updatedAt ?? "")-\(archived)"
+        if etag == ifNoneMatch {
+            operations.append("304")
+            return .notModified
+        }
+        return .modified(result, etag: etag)
+    }
+
+    private var pendingRequests: PaseoWireMessages.Value {
+        .array(pending ? [.object([
+            "agentId": .string("a"), "request": .object(["id": .string("p"), "name": .string("Shell")]),
+        ])] : [])
+    }
     var archived = false
     var requestedCursor: TimelineCursor?
 
@@ -180,12 +342,12 @@ private actor GatewayMock: GatewayClient {
         switch operation {
         case .snapshot:
             operations.append("snapshot")
+            var agent: Object = ["id": .string("a"), "status": .string(snapshotStatus)]
+            if let updatedAt { agent["updatedAt"] = .string(updatedAt) }
             return [
                 "connected": .bool(true), "serverId": .string("mini"),
-                "agents": .array(archived ? [] : [.object(["agent": .object(["id": .string("a"), "status": .string("idle")])])]),
-                "permissions": .array(pending ? [.object([
-                    "agentId": .string("a"), "request": .object(["id": .string("p"), "name": .string("Shell")]),
-                ])] : []),
+                "agents": .array(archived ? [] : [.object(["agent": .object(agent)])]),
+                "permissions": pendingRequests,
             ]
         case .timeline(_, _, let cursor):
             operations.append("timeline")
@@ -196,7 +358,8 @@ private actor GatewayMock: GatewayClient {
                 ])])
             }
             return [
-                "agentId": .string("a"), "status": .string("idle"),
+                "agentId": .string("a"), "status": .string(timelineStatus),
+                "permissions": pendingRequests,
                 "entries": .array(cursor == nil ? [entry(3, "Projected reply"), entry(4, "Latest")] :
                     [entry(1, "First"), entry(3, "Duplicate")]),
                 "hasOlder": .bool(cursor == nil),
@@ -234,6 +397,25 @@ private final class UnauthorizedProtocol: URLProtocol, @unchecked Sendable {
               let response = HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data((request.value(forHTTPHeaderField: "Authorization") ?? "").utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+private final class ConditionalProtocol: URLProtocol, @unchecked Sendable {
+    static let etag = "\"test-etag\""
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let matches = request.value(forHTTPHeaderField: "If-None-Match") == Self.etag
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: matches ? 304 : 200,
+                                             httpVersion: nil, headerFields: ["ETag": Self.etag]) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !matches { client?.urlProtocol(self, didLoad: Data("{}".utf8)) }
         client?.urlProtocolDidFinishLoading(self)
     }
 

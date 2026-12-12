@@ -6,6 +6,7 @@ struct AgentChatView: View {
     let agentID: String
     let title: String
 
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @State private var draft = ""
     @State private var isSending = false
 
@@ -36,7 +37,7 @@ struct AgentChatView: View {
                         Task { await store.loadOlderMessages(agentId: agentID) }
                     } label: {
                         if store.isLoadingOlderMessages {
-                            ProgressView().controlSize(.mini)
+                            Text("加载中…").font(.caption2)
                         } else {
                             Label("加载更早消息", systemImage: "arrow.up")
                                 .font(.caption2)
@@ -59,9 +60,11 @@ struct AgentChatView: View {
 
                 if let replyStatus {
                     HStack(alignment: .center, spacing: 6) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .accessibilityHidden(true)
+                        if !isLuminanceReduced {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .accessibilityHidden(true)
+                        }
                         Text(verbatim: replyStatus)
                             .font(.footnote.weight(.semibold))
                     }
@@ -113,8 +116,9 @@ struct AgentChatView: View {
         .toolbar {
             if isRunning {
                 ToolbarItem(placement: .primaryAction) {
-                    ProgressView()
-                        .controlSize(.mini)
+                    Circle()
+                        .fill(.green)
+                        .frame(width: 6, height: 6)
                         .accessibilityLabel("正在回答")
                 }
             }

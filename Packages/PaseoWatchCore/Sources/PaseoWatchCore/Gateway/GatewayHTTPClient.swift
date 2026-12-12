@@ -15,6 +15,7 @@ public struct GatewayTimelinePage: Sendable {
     public let status: String?
     public let hasOlder: Bool
     public let oldestCursor: TimelineCursor?
+    public let permissions: [PaseoWireMessages.Value]?
     public let entries: [PaseoWireMessages.Value]
 
     init(_ body: PaseoWireMessages.Object) throws {
@@ -24,6 +25,7 @@ public struct GatewayTimelinePage: Sendable {
         agentId = id
         status = body["status"]?.string
         self.entries = entries
+        permissions = body["permissions"]?.array
         if let cursor = body["oldestCursor"]?.object, let epoch = cursor["epoch"]?.string,
            !epoch.isEmpty, let seq = cursor["seq"]?.integer, seq >= 0 {
             oldestCursor = TimelineCursor(epoch: epoch, seq: seq)
@@ -44,16 +46,45 @@ public enum GatewayRequest: Sendable {
     case permission(requestId: String, agentId: String, behavior: PaseoWireMessages.PermissionBehavior)
 }
 
+public enum GatewayConditionalResponse<Body: Sendable>: Sendable {
+    case modified(Body, etag: String?)
+    case notModified
+}
+
 public protocol GatewayClient: Sendable {
     func request(_ request: GatewayRequest) async throws -> PaseoWireMessages.Object
+    func conditionalRequest(_ request: GatewayRequest, ifNoneMatch: String?) async throws
+        -> GatewayConditionalResponse<PaseoWireMessages.Object>
 }
 
 public extension GatewayClient {
+    func conditionalRequest(_ request: GatewayRequest, ifNoneMatch: String?) async throws
+        -> GatewayConditionalResponse<PaseoWireMessages.Object> {
+        .modified(try await self.request(request), etag: nil)
+    }
+
+    func fetchSnapshot(ifNoneMatch: String? = nil) async throws -> GatewayConditionalResponse<PaseoWireMessages.Object> {
+        try await conditionalRequest(.snapshot, ifNoneMatch: ifNoneMatch)
+    }
+
     func fetchTimeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil) async throws -> GatewayTimelinePage {
-        let body = try await request(.timeline(agentId: agentId, limit: limit, beforeCursor: beforeCursor))
-        let page = try GatewayTimelinePage(body)
-        guard page.agentId == agentId else { throw GatewayHTTPClient.ClientError.invalidResponse }
+        guard case .modified(let page, _) = try await fetchTimeline(
+            agentId: agentId, limit: limit, beforeCursor: beforeCursor, ifNoneMatch: nil
+        ) else { throw GatewayHTTPClient.ClientError.invalidResponse }
         return page
+    }
+
+    func fetchTimeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil, ifNoneMatch: String?) async throws
+        -> GatewayConditionalResponse<GatewayTimelinePage> {
+        switch try await conditionalRequest(.timeline(agentId: agentId, limit: limit, beforeCursor: beforeCursor),
+                                            ifNoneMatch: ifNoneMatch) {
+        case .notModified:
+            return .notModified
+        case .modified(let body, let etag):
+            let page = try GatewayTimelinePage(body)
+            guard page.agentId == agentId else { throw GatewayHTTPClient.ClientError.invalidResponse }
+            return .modified(page, etag: etag)
+        }
     }
 }
 
@@ -93,7 +124,16 @@ public struct GatewayHTTPClient: GatewayClient {
     }
 
     public func request(_ request: GatewayRequest) async throws -> PaseoWireMessages.Object {
-        let urlRequest = try makeRequest(request)
+        guard case .modified(let body, _) = try await conditionalRequest(request, ifNoneMatch: nil) else {
+            throw ClientError.invalidResponse
+        }
+        return body
+    }
+
+    public func conditionalRequest(_ request: GatewayRequest, ifNoneMatch: String?) async throws
+        -> GatewayConditionalResponse<PaseoWireMessages.Object> {
+        var urlRequest = try makeRequest(request)
+        urlRequest.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match")
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await session.data(for: urlRequest, delegate: delegate)
@@ -102,11 +142,12 @@ public struct GatewayHTTPClient: GatewayClient {
             throw ClientError.network(error.code.rawValue)
         }
         guard let response = response as? HTTPURLResponse else { throw ClientError.invalidResponse }
+        if response.statusCode == 304, ifNoneMatch != nil { return .notModified }
         guard (200..<300).contains(response.statusCode) else { throw ClientError.http(response.statusCode) }
         guard let body = try? JSONDecoder().decode(PaseoWireMessages.Object.self, from: data) else {
             throw ClientError.invalidResponse
         }
-        return body
+        return .modified(body, etag: response.value(forHTTPHeaderField: "ETag"))
     }
 
     @discardableResult

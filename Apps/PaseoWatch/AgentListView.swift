@@ -52,7 +52,7 @@ struct AgentListView: View {
                     AgentChatView(store: store, agentID: agent.id, title: agent.title)
                 } label: {
                     HStack(spacing: 8) {
-                        Circle().fill(statusColor(agent.status)).frame(width: 7, height: 7)
+                        Circle().fill(statusColor(agent)).frame(width: 7, height: 7)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(agent.title).lineLimit(2)
@@ -108,12 +108,11 @@ struct AgentListView: View {
         }
     }
 
-    private func statusColor(_ status: String) -> Color {
-        switch status {
-        case "running": .green
-        case "initializing": .yellow
-        case "error": .red
-        default: .gray
-        }
+    private func statusColor(_ agent: AgentSummary) -> Color {
+        if store.permissions.contains(where: { $0.id.agentID == agent.id }) { return .orange }
+        if agent.isRunning { return .blue }
+        if agent.status == "error" { return .red }
+        if store.isUnreadCompleted(agent.id) { return .green }
+        return .secondary.opacity(0.35)
     }
 }

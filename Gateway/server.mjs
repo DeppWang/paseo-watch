@@ -204,6 +204,7 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
         Number(waiting.has(b.agent.id)) - Number(waiting.has(a.agent.id)) || activity(b.agent) - activity(a.agent));
       return { serverId: serverId ?? null, connected, agents: sorted, permissions: [...permissions.values()] };
     },
+    pendingPermissions: () => [...permissions.values()],
     request,
     async respond(agentId, requestId, behavior) {
       const key = permissionKey(agentId, requestId);
@@ -336,20 +337,23 @@ export function createGateway({
   const server = createServer({ requestTimeout: 60000, headersTimeout: 10000 }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    const reply = (status, value) => {
+    const reply = (status, value, conditional = false) => {
       const json = Buffer.from(JSON.stringify(value));
-      if (json.length > 1024) {
-        res.setHeader('Vary', 'Accept-Encoding');
-        if (acceptsGzip(req.headers['accept-encoding'])) {
-          const compressed = gzipSync(json);
-          res.setHeader('Content-Encoding', 'gzip');
-          res.writeHead(status);
-          res.end(compressed);
+      const gzip = json.length > 1024 && acceptsGzip(req.headers['accept-encoding']);
+      if (json.length > 1024 || conditional) res.setHeader('Vary', 'Accept-Encoding');
+      if (conditional) {
+        const etag = `"${digest(json).subarray(0, 16).toString('hex')}${gzip ? '-gzip' : ''}"`;
+        res.setHeader('ETag', etag);
+        const validators = req.headers['if-none-match']?.split(',') ?? [];
+        if (validators.some(value => ['*', etag].includes(value.trim().replace(/^W\//, '')))) {
+          res.writeHead(304);
+          res.end();
           return;
         }
       }
+      if (gzip) res.setHeader('Content-Encoding', 'gzip');
       res.writeHead(status);
-      res.end(json);
+      res.end(gzip ? gzipSync(json) : json);
     };
     try {
       const url = new URL(req.url, 'http://localhost');
@@ -357,7 +361,7 @@ export function createGateway({
       if (!path.startsWith('/v1/')) return reply(404, { error: 'Not found.' });
       const bearer = /^Bearer ([^ ]+)$/.exec(req.headers.authorization ?? '')?.[1];
       if (!timingSafeEqual(digest(bearer ?? ''), expectedToken)) return reply(401, { error: 'Unauthorized.' });
-      if (req.method === 'GET' && path === '/v1/snapshot') return reply(200, daemon.snapshot());
+      if (req.method === 'GET' && path === '/v1/snapshot') return reply(200, daemon.snapshot(), true);
       if (req.method === 'GET' && path === '/v1/workspaces') {
         const { payload } = await rpc('fetch_workspaces_request', { page: { limit: 20 } }, ['fetch_workspaces_response']);
         const workspaces = (payload.entries ?? []).map(({ id, name, projectDisplayName, projectRootPath, workspaceDirectory, branch }) =>
@@ -392,7 +396,8 @@ export function createGateway({
       if (route) {
         const agentId = required(decodeURIComponent(route[1]));
         if (req.method === 'GET' && route[2] === 'timeline') {
-          return reply(200, await fetchTimeline(rpc, agentId, url.searchParams));
+          const timeline = await fetchTimeline(rpc, agentId, url.searchParams);
+          return reply(200, { ...timeline, permissions: daemon.pendingPermissions() }, true);
         }
         if (req.method === 'POST' && route[2] === 'messages') {
           const body = await readBody(req);

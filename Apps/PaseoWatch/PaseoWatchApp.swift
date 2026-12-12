@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct PaseoWatchApp: App {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @State private var store = PaseoWatchStore()
     @State private var sheet: PresentedSheet?
     @State private var deferredPermission = false
@@ -25,8 +26,8 @@ struct PaseoWatchApp: App {
                     chatDestination: $chatDestination
                 )
             }
-            .onChange(of: scenePhase, initial: true) { _, phase in
-                if phase == .active { store.becameActive() }
+            .onChange(of: scenePhase == .active && !isLuminanceReduced, initial: true) { _, isActive in
+                if isActive { store.becameActive() }
                 else { store.becameInactive() }
             }
             .onChange(of: store.permissions.first?.id, initial: true) { _, id in

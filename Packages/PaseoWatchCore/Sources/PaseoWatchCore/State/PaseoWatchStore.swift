@@ -17,6 +17,7 @@ public final class PaseoWatchStore {
         var hasOlder: Bool
         var cursor: TimelineCursor?
     }
+    public private(set) var unreadCompletedAgentIDs: Set<String> = []
     public private(set) var permissions: [PermissionRequest] = []
     public private(set) var workspaces: [WorkspaceSummary] = []
     public private(set) var isLoadingWorkspaces = false
@@ -25,13 +26,20 @@ public final class PaseoWatchStore {
     public private(set) var agentCreationError: String?
     public var actionError: String?
 
+    private static let lastSeenKey = "PaseoWatch.agentLastSeenAt"
+    @ObservationIgnored private let preferences: UserDefaults
+    @ObservationIgnored private var lastSeenAt: [String: TimeInterval]
     private var entries: [AgentSummary] = []
     @ObservationIgnored private let storage: any GatewayConfigurationStorage
     @ObservationIgnored private let factory: @Sendable (GatewayConfig) -> any GatewayClient
     @ObservationIgnored private var gateway: (any GatewayClient)?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var snapshotTask: Task<Void, Never>?
-    @ObservationIgnored private let snapshotInterval: Duration
+    @ObservationIgnored private let idleSnapshotInterval: Duration
+    @ObservationIgnored private let runningSnapshotInterval: Duration
+    @ObservationIgnored private let timelineInterval: Duration
+    @ObservationIgnored private var snapshotETag: String?
+    @ObservationIgnored private var timelineETag: String?
     @ObservationIgnored private var isForeground = false
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var timelineTask: Task<Void, Never>?
@@ -46,11 +54,18 @@ public final class PaseoWatchStore {
     public init(
         gatewayStorage: any GatewayConfigurationStorage = GatewayConfigStore(),
         gatewayFactory: @escaping @Sendable (GatewayConfig) -> any GatewayClient = { GatewayHTTPClient(config: $0) },
-        snapshotInterval: Duration = .seconds(4)
+        idleSnapshotInterval: Duration = .seconds(15),
+        runningSnapshotInterval: Duration = .seconds(8),
+        timelineInterval: Duration = .seconds(4),
+        preferences: UserDefaults = .standard
     ) {
+        self.preferences = preferences
+        lastSeenAt = preferences.dictionary(forKey: Self.lastSeenKey) as? [String: TimeInterval] ?? [:]
         storage = gatewayStorage
         factory = gatewayFactory
-        self.snapshotInterval = snapshotInterval
+        self.idleSnapshotInterval = idleSnapshotInterval
+        self.runningSnapshotInterval = runningSnapshotInterval
+        self.timelineInterval = timelineInterval
     }
 
     public var isConnected: Bool {
@@ -72,25 +87,20 @@ public final class PaseoWatchStore {
     }
 
     public func becameActive() {
+        guard !isForeground else { return }
         isForeground = true
-        if gateway == nil {
-            reconnect()
-        } else {
-            startSnapshot()
-            schedulePolling()
-            if activeAgentID != nil { startTimeline() }
-        }
+        if gateway == nil { reconnect() }
+        else { refreshVisiblePage() }
     }
 
     public func becameInactive() {
         isForeground = false
-        pollTask?.cancel()
-        snapshotTask?.cancel()
+        pauseSnapshots()
         timelineTask?.cancel()
-        pollTask = nil
-        snapshotTask = nil
         timelineTask = nil
         timelineSelection = UUID()
+        olderRequest = nil
+        isLoadingOlderMessages = false
     }
 
     public func reconnect() {
@@ -99,11 +109,26 @@ public final class PaseoWatchStore {
             guard let config = try storage.load() else { return }
             gateway = factory(config)
             state = .connecting
-            startSnapshot()
-            schedulePolling()
+            refreshVisiblePage()
         } catch {
             state = .failed(message: "Could not load or save HTTPS Gateway settings.")
         }
+    }
+
+    private func refreshVisiblePage() {
+        if activeAgentID != nil, isConnected {
+            startTimeline()
+        } else {
+            startSnapshot()
+            schedulePolling()
+        }
+    }
+
+    private func pauseSnapshots() {
+        pollTask?.cancel()
+        snapshotTask?.cancel()
+        pollTask = nil
+        snapshotTask = nil
     }
 
     public func disconnect() {
@@ -115,9 +140,12 @@ public final class PaseoWatchStore {
         pollTask = nil
         timelineTask = nil
         gateway = nil
+        snapshotETag = nil
+        timelineETag = nil
         archivedDuringSnapshot = []
         archiving = []
         entries = []
+        unreadCompletedAgentIDs = []
         permissions = []
         workspaces = []
         timelineCache = [:]
@@ -185,26 +213,45 @@ public final class PaseoWatchStore {
         }
     }
 
+    public func isUnreadCompleted(_ agentId: String) -> Bool {
+        unreadCompletedAgentIDs.contains(agentId)
+    }
+
+    private func markAgentSeen(_ agentId: String, updatedAt: Date? = nil) {
+        unreadCompletedAgentIDs.remove(agentId)
+        let activity = updatedAt ?? entries.first(where: { $0.id == agentId })?.updatedAt
+        lastSeenAt[agentId] = max(Date.now.timeIntervalSince1970, activity?.timeIntervalSince1970 ?? 0,
+                                  lastSeenAt[agentId] ?? 0)
+        preferences.set(lastSeenAt, forKey: Self.lastSeenKey)
+    }
+
     public func openTimeline(agentId: String) {
         guard activeAgentID != agentId else { return }
         activeAgentID = agentId
+        markAgentSeen(agentId)
+        pauseSnapshots()
+        timelineETag = nil
         olderRequest = nil
         isLoadingOlderMessages = false
         showTimeline(timelineCache[agentId])
-        startTimeline()
+        refreshVisiblePage()
     }
 
     public func closeTimeline(agentId: String) {
         guard activeAgentID == agentId else { return }
+        markAgentSeen(agentId)
         activeAgentID = nil
         olderRequest = nil
         isLoadingOlderMessages = false
         showTimeline(nil)
+        snapshotETag = nil
+        timelineETag = nil
         startTimeline()
+        refreshVisiblePage()
     }
 
     public func loadOlderMessages(agentId: String) async {
-        guard activeAgentID == agentId, !isLoadingOlderMessages, let gateway,
+        guard isForeground, activeAgentID == agentId, !isLoadingOlderMessages, let gateway,
               let cached = timelineCache[agentId], cached.hasOlder, let cursor = cached.cursor else { return }
         let token = generation
         let request = UUID()
@@ -294,9 +341,19 @@ public final class PaseoWatchStore {
 
     @discardableResult
     public func respondPermission(agentId: String, requestId: String, behavior: PaseoWireMessages.PermissionBehavior) async -> Bool {
-        guard await perform(.permission(requestId: requestId, agentId: agentId, behavior: behavior)) else { return false }
-        permissions.removeAll { $0.id == .init(agentID: agentId, requestID: requestId) }
-        return true
+        let token = generation
+        do {
+            _ = try await request(.permission(requestId: requestId, agentId: agentId, behavior: behavior))
+            permissions.removeAll { $0.id == .init(agentID: agentId, requestID: requestId) }
+            pauseSnapshots()
+            snapshotETag = nil
+            timelineETag = nil
+            refreshVisiblePage()
+            return true
+        } catch {
+            if token == generation, !Task.isCancelled { actionError = errorMessage(error) }
+            return false
+        }
     }
 
     @discardableResult
@@ -309,6 +366,7 @@ public final class PaseoWatchStore {
                 throw GatewayHTTPClient.ClientError.invalidResponse
             }
             if snapshotTask != nil { archivedDuringSnapshot.insert(agentId) }
+            markAgentSeen(agentId)
             entries.removeAll { $0.id == agentId }
             timelineCache.removeValue(forKey: agentId)
             timelineRecency.removeAll { $0 == agentId }
@@ -334,8 +392,7 @@ public final class PaseoWatchStore {
         let token = generation
         do {
             _ = try await request(operation)
-            startSnapshot()
-            if activeAgentID != nil { startTimeline() }
+            refreshVisiblePage()
             return true
         } catch {
             if token == generation, !Task.isCancelled { actionError = errorMessage(error) }
@@ -344,19 +401,24 @@ public final class PaseoWatchStore {
     }
 
     private func startSnapshot() {
-        guard isForeground, snapshotTask == nil, let gateway else { return }
+        guard isForeground, snapshotTask == nil, activeAgentID == nil || !isConnected, let gateway else { return }
         let token = generation
+        let validator = snapshotETag
         archivedDuringSnapshot = []
         snapshotTask = Task { [weak self] in
             do {
-                let snapshot = try await gateway.request(.snapshot)
+                let response = try await gateway.fetchSnapshot(ifNoneMatch: validator)
                 guard let self, token == self.generation, !Task.isCancelled else { return }
-                self.applySnapshot(snapshot)
+                if case .modified(let snapshot, let etag) = response {
+                    self.applySnapshot(snapshot)
+                    self.snapshotETag = self.isConnected ? etag : nil
+                }
             } catch {
                 guard let self, token == self.generation, !Task.isCancelled else { return }
+                self.snapshotETag = nil
                 self.state = .failed(message: self.errorMessage(error))
             }
-            if self?.generation == token { self?.snapshotTask = nil }
+            if self?.generation == token, !Task.isCancelled { self?.snapshotTask = nil }
         }
     }
 
@@ -369,13 +431,34 @@ public final class PaseoWatchStore {
             state = .failed(message: "Gateway returned an invalid snapshot.")
             return
         }
-        let reopening = !isConnected
-        entries = agents.compactMap(\.object).compactMap { entry in
+        let previouslyRunning = Set(entries.filter(\.isRunning).map(\.id))
+        let updated: [AgentSummary] = agents.compactMap(\.object).compactMap { entry in
             guard let agent = entry["agent"]?.object, let id = agent["id"]?.string,
                   !archivedDuringSnapshot.contains(id) else { return nil }
             let project = entry["project"]?.object
             return summary(agent, workspace: project?["workspaceName"]?.string ?? project?["projectName"]?.string)
         }
+        for agent in updated where !agent.isRunning {
+            let id = agent.id
+            let hasNewUpdate = if let seen = lastSeenAt[id], let timestamp = agent.updatedAt {
+                timestamp.timeIntervalSince1970 > seen
+            } else {
+                false
+            }
+            guard previouslyRunning.contains(id) || hasNewUpdate else { continue }
+            if activeAgentID == id { markAgentSeen(id, updatedAt: agent.updatedAt) }
+            else { unreadCompletedAgentIDs.insert(id) }
+        }
+        entries = updated
+        applyPermissions(requests)
+        state = .connected(serverId: serverID)
+        if activeAgentID != nil {
+            pauseSnapshots()
+            startTimeline()
+        }
+    }
+
+    private func applyPermissions(_ requests: [PaseoWireMessages.Value]) {
         permissions = requests.compactMap(\.object).compactMap { payload in
             guard let agent = payload["agentId"]?.string, !archivedDuringSnapshot.contains(agent),
                   let request = payload["request"]?.object, let id = request["id"]?.string else { return nil }
@@ -386,22 +469,24 @@ public final class PaseoWatchStore {
                 prompt: request["description"]?.string.map { WatchTimeline.summary($0, limit: 300) }
             )
         }
-        state = .connected(serverId: serverID)
-        if let id = activeAgentID, timelineTask == nil,
-           reopening || entries.contains(where: { $0.id == id && $0.isRunning }) { startTimeline() }
     }
 
     private func schedulePolling() {
-        guard isForeground, pollTask == nil, gateway != nil else { return }
+        guard isForeground, pollTask == nil, gateway != nil, activeAgentID == nil || !isConnected else { return }
         let token = generation
-        let interval = snapshotInterval
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
+                await self?.snapshotTask?.value
+                guard let interval = self?.nextSnapshotInterval else { return }
                 do { try await Task.sleep(for: interval) } catch { return }
                 guard let self, !Task.isCancelled, self.generation == token, self.isForeground else { return }
                 self.startSnapshot()
             }
         }
+    }
+
+    private var nextSnapshotInterval: Duration {
+        entries.contains(where: \.isRunning) ? runningSnapshotInterval : idleSnapshotInterval
     }
 
     private func startTimeline() {
@@ -411,38 +496,56 @@ public final class PaseoWatchStore {
         guard isForeground, let id = activeAgentID, let gateway, isConnected else { return }
         let token = generation
         let selection = timelineSelection
+        let interval = timelineInterval
         timelineTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
-                    let page = try await gateway.fetchTimeline(agentId: id)
+                    let response = try await gateway.fetchTimeline(agentId: id, ifNoneMatch: self?.timelineETag)
                     guard let self, self.generation == token, self.timelineSelection == selection,
                           !Task.isCancelled else { return }
-                    self.mergeTail(page, agentId: id)
-                    guard page.status == "running" else { break }
-                    try await Task.sleep(for: .seconds(2))
+                    if case .modified(let page, let etag) = response {
+                        self.timelineETag = page.status == nil ? nil : etag
+                        self.mergeTail(page, agentId: id)
+                        if let requests = page.permissions { self.applyPermissions(requests) }
+                        self.updateAgentStatus(page.status, agentId: id)
+                    }
+                    guard self.entries.contains(where: { $0.id == id && $0.isRunning }) else { break }
                 } catch {
-                    if let self, self.generation == token, self.timelineSelection == selection, !Task.isCancelled,
-                       self.messages.isEmpty { self.actionError = self.errorMessage(error) }
-                    break
+                    guard let self, self.generation == token, self.timelineSelection == selection,
+                          !Task.isCancelled else { return }
+                    if self.messages.isEmpty { self.actionError = self.errorMessage(error) }
+                    if !self.entries.contains(where: { $0.id == id && $0.isRunning }) { break }
                 }
+                do { try await Task.sleep(for: interval) } catch { return }
             }
             if let self, self.generation == token, self.timelineSelection == selection { self.timelineTask = nil }
         }
     }
 
+    private func updateAgentStatus(_ status: String?, agentId: String) {
+        guard let status, let index = entries.firstIndex(where: { $0.id == agentId }),
+              entries[index].status != status else { return }
+        let agent = entries[index]
+        entries[index] = AgentSummary(id: agent.id, title: agent.title, status: status, workspace: agent.workspace,
+                                      provider: agent.provider, activityAt: agent.activityAt, updatedAt: agent.updatedAt)
+        if agent.isRunning, !entries[index].isRunning { markAgentSeen(agentId) }
+    }
+
     private func summary(_ agent: PaseoWireMessages.Object, workspace: String?, fallbackDate: Date? = nil) -> AgentSummary? {
         guard let id = agent["id"]?.string, !id.isEmpty else { return nil }
         let provider = agent["provider"]?.string
-        let activity = ["updatedAt", "lastUserMessageAt", "createdAt"].compactMap { agent[$0]?.string }
-            .compactMap { value in
-                (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
-                    ?? (try? Date.ISO8601FormatStyle().parse(value))
-            }.max()
+        func date(_ key: String) -> Date? {
+            guard let value = agent[key]?.string else { return nil }
+            return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+                ?? (try? Date.ISO8601FormatStyle().parse(value))
+        }
+        let updated = date("updatedAt")
+        let activity = [updated, date("lastUserMessageAt"), date("createdAt")].compactMap { $0 }.max()
         return AgentSummary(
             id: id, title: agent["title"]?.string ?? provider ?? "Agent",
             status: agent["status"]?.string ?? "unknown",
             workspace: workspace ?? agent["cwd"]?.string?.split(separator: "/").last.map(String.init),
-            provider: provider, activityAt: activity ?? fallbackDate
+            provider: provider, activityAt: activity ?? fallbackDate, updatedAt: updated
         )
     }
 

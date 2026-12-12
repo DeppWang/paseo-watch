@@ -7,12 +7,13 @@ public struct AgentSummary: Identifiable, Equatable, Sendable {
     public let workspace: String?
     public let provider: String?
     public let activityAt: Date?
+    public let updatedAt: Date?
 
     public var isRunning: Bool { status == "running" }
 
     public init(
         id: String, title: String, status: String = "idle", workspace: String? = nil,
-        provider: String? = nil, activityAt: Date? = nil
+        provider: String? = nil, activityAt: Date? = nil, updatedAt: Date? = nil
     ) {
         self.id = id
         self.title = title
@@ -20,5 +21,6 @@ public struct AgentSummary: Identifiable, Equatable, Sendable {
         self.workspace = workspace
         self.provider = provider
         self.activityAt = activityAt
+        self.updatedAt = updatedAt
     }
 }

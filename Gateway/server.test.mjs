@@ -121,18 +121,18 @@ function inProcessDaemon() {
   };
 }
 
-function inProcessRequest(server, path, body, token, method, encoding) {
+function inProcessRequest(server, path, body, token, method, encoding, etag) {
   return new Promise(resolve => {
     const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), {
       url: '/v1/' + path, method,
-      headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), 'accept-encoding': encoding },
+      headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), 'accept-encoding': encoding, ...(etag ? { 'if-none-match': etag } : {}) },
     });
     const headers = new Headers();
     const res = {
       writable: true, status: 0, headers,
       setHeader(name, value) { headers.set(name, value); },
       writeHead(status) { this.status = status; },
-      end(data) { resolve({ status: this.status, headers, json: () => JSON.parse(headers.get('content-encoding') === 'gzip' ? gunzipSync(data) : data) }); },
+      end(data) { resolve({ status: this.status, headers, text: () => data?.toString() ?? '', json: () => JSON.parse(headers.get('content-encoding') === 'gzip' ? gunzipSync(data) : data) }); },
     };
     server.emit('request', req, res);
   });
@@ -198,15 +198,15 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
     mock.close();
   });
   const port = mock.port ? await listen(gateway) : undefined;
-  async function call(path, { body, token = TOKEN, status = 200, method = body === undefined ? "GET" : "POST", encoding = "identity", withHeaders = false } = {}) {
+  async function call(path, { body, token = TOKEN, status = 200, method = body === undefined ? "GET" : "POST", encoding = "identity", withHeaders = false, etag } = {}) {
     const response = port ? await fetch('http://127.0.0.1:' + port + '/v1/' + path, {
       method,
-      headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), 'Accept-Encoding': encoding },
+      headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), 'Accept-Encoding': encoding, ...(etag ? { 'If-None-Match': etag } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
-    }) : await inProcessRequest(gateway, path, body, token, method, encoding);
+    }) : await inProcessRequest(gateway, path, body, token, method, encoding, etag);
     assert.equal(response.status, status);
     assert.equal(response.headers.get('cache-control'), 'no-store');
-    const data = await response.json();
+    const data = status === 304 ? await response.text() : await response.json();
     return withHeaders ? { data, headers: response.headers } : data;
   }
   await t.test('401 for missing and incorrect tokens', async () => {
@@ -266,6 +266,14 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
     assert.equal(zipped.headers.get('content-encoding'), 'gzip');
     assert.equal(zipped.headers.get('vary'), 'Accept-Encoding');
     assert.equal(zipped.data.entries[0].item.text, 'Compressible '.repeat(180));
+    const validator = zipped.headers.get('etag');
+    assert.match(validator, /^"[a-f0-9]{32}-gzip"$/);
+    const unchanged = await call('agents/gzip/timeline',
+      { encoding: 'gzip', etag: validator, status: 304, withHeaders: true });
+    assert.equal(unchanged.headers.get('etag'), validator);
+    assert.equal(unchanged.data, '');
+    const plain = await call('agents/gzip/timeline', { etag: validator, withHeaders: true });
+    assert.notEqual(plain.headers.get('etag'), validator);
     const refused = await call('agents/gzip/timeline', { encoding: 'gzip;q=0', withHeaders: true });
     assert.equal(refused.headers.get('content-encoding'), null);
     const small = await call('agents/a/timeline', { encoding: 'gzip', withHeaders: true });
@@ -278,9 +286,25 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
   await t.test('cancel', async () => {
     assert.deepEqual(await call('agents/a/cancel', { body: {} }), { stopped: true });
   });
-  await t.test('permission resolves and leaves snapshot', async () => {
+  await t.test('snapshot and timeline validators change when a permission resolves', async () => {
+    const paths = ['snapshot', 'agents/a/timeline'];
+    const before = [];
+    for (const path of paths) {
+      const first = await call(path, { withHeaders: true });
+      const etag = first.headers.get('etag');
+      assert.match(etag, /^"[a-f0-9]{32}"$/);
+      assert.ok(first.data.permissions.some(item => item.request.id === 'p1'));
+      const unchanged = await call(path, { etag, status: 304, withHeaders: true });
+      assert.equal(unchanged.headers.get('etag'), etag);
+      assert.equal(unchanged.data, '');
+      before.push(etag);
+    }
     assert.deepEqual(await call('permissions/p1', { body: { agentId: 'a', behavior: 'allow' } }), { resolved: true });
-    assert.deepEqual((await call('snapshot')).permissions.map(item => item.request.id), ['p2']);
+    for (const [i, path] of paths.entries()) {
+      const changed = await call(path, { etag: before[i], withHeaders: true });
+      assert.notEqual(changed.headers.get('etag'), before[i]);
+      assert.deepEqual(changed.data.permissions.map(item => item.request.id), ['p2']);
+    }
   });
   await t.test('DELETE archives the agent and discards its pending permissions', async () => {
     await call('agents/missing', { method: 'DELETE', status: 422 });
