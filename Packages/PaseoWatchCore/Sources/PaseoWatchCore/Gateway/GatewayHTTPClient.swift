@@ -1,16 +1,60 @@
 import Foundation
 
+public struct TimelineCursor: Codable, Equatable, Sendable {
+    public let epoch: String
+    public let seq: Int64
+
+    public init(epoch: String, seq: Int64) {
+        self.epoch = epoch
+        self.seq = seq
+    }
+}
+
+public struct GatewayTimelinePage: Sendable {
+    public let agentId: String
+    public let status: String?
+    public let hasOlder: Bool
+    public let oldestCursor: TimelineCursor?
+    public let entries: [PaseoWireMessages.Value]
+
+    init(_ body: PaseoWireMessages.Object) throws {
+        guard let id = body["agentId"]?.string, let entries = body["entries"]?.array else {
+            throw GatewayHTTPClient.ClientError.invalidResponse
+        }
+        agentId = id
+        status = body["status"]?.string
+        self.entries = entries
+        if let cursor = body["oldestCursor"]?.object, let epoch = cursor["epoch"]?.string,
+           !epoch.isEmpty, let seq = cursor["seq"]?.integer, seq >= 0 {
+            oldestCursor = TimelineCursor(epoch: epoch, seq: seq)
+        } else {
+            oldestCursor = nil
+        }
+        hasOlder = body["hasOlder"] == .bool(true) && oldestCursor != nil
+    }
+}
+
 public enum GatewayRequest: Sendable {
     case snapshot, workspaces
     case create(workspaceId: String, cwd: String, provider: String, prompt: String)
-    case timeline(agentId: String)
+    case timeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil)
     case message(agentId: String, text: String, messageId: String)
     case cancel(agentId: String)
+    case archive(agentId: String)
     case permission(requestId: String, agentId: String, behavior: PaseoWireMessages.PermissionBehavior)
 }
 
 public protocol GatewayClient: Sendable {
     func request(_ request: GatewayRequest) async throws -> PaseoWireMessages.Object
+}
+
+public extension GatewayClient {
+    func fetchTimeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil) async throws -> GatewayTimelinePage {
+        let body = try await request(.timeline(agentId: agentId, limit: limit, beforeCursor: beforeCursor))
+        let page = try GatewayTimelinePage(body)
+        guard page.agentId == agentId else { throw GatewayHTTPClient.ClientError.invalidResponse }
+        return page
+    }
 }
 
 public struct GatewayHTTPClient: GatewayClient {
@@ -40,7 +84,7 @@ public struct GatewayHTTPClient: GatewayClient {
             let configuration = URLSessionConfiguration.default
             configuration.allowsExpensiveNetworkAccess = true
             configuration.allowsConstrainedNetworkAccess = true
-            configuration.timeoutIntervalForRequest = 15
+            configuration.timeoutIntervalForRequest = 45
             configuration.urlCache = nil
             configuration.httpShouldSetCookies = false
             configuration.urlCredentialStorage = nil
@@ -65,11 +109,20 @@ public struct GatewayHTTPClient: GatewayClient {
         return body
     }
 
+    @discardableResult
+    public func archiveAgent(agentId: String) async throws -> Bool {
+        guard try await request(.archive(agentId: agentId))["archived"] == .bool(true) else {
+            throw ClientError.invalidResponse
+        }
+        return true
+    }
+
     func makeRequest(_ request: GatewayRequest) throws -> URLRequest {
         typealias Value = PaseoWireMessages.Value
         let path: [String]
         var body: PaseoWireMessages.Object?
         var query: [URLQueryItem]?
+        var method = "GET"
         switch request {
         case .snapshot: path = ["snapshot"]
         case .workspaces: path = ["workspaces"]
@@ -77,15 +130,23 @@ public struct GatewayHTTPClient: GatewayClient {
             path = ["agents"]
             body = ["workspaceId": .string(workspace), "cwd": .string(cwd),
                     "provider": .string(provider), "initialPrompt": .string(prompt)]
-        case .timeline(let id):
+        case .timeline(let id, let limit, let cursor):
+            guard (1...60).contains(limit) else { throw ClientError.invalidResource }
             path = ["agents", id, "timeline"]
-            query = [URLQueryItem(name: "limit", value: "60")]
+            query = [URLQueryItem(name: "limit", value: String(limit))]
+            if let cursor {
+                query?.append(URLQueryItem(name: "beforeEpoch", value: cursor.epoch))
+                query?.append(URLQueryItem(name: "beforeSeq", value: String(cursor.seq)))
+            }
         case .message(let id, let text, let message):
             path = ["agents", id, "messages"]
             body = ["text": .string(text), "messageId": .string(message)]
         case .cancel(let id):
             path = ["agents", id, "cancel"]
             body = [:]
+        case .archive(let id):
+            path = ["agents", id]
+            method = "DELETE"
         case .permission(let id, let agent, let behavior):
             path = ["permissions", id]
             body = ["agentId": .string(agent), "behavior": .string(behavior.rawValue)]
@@ -102,8 +163,12 @@ public struct GatewayHTTPClient: GatewayClient {
         if parts.percentEncodedPath.hasSuffix("/") { parts.percentEncodedPath.removeLast() }
         parts.percentEncodedPath += "/v1/" + encoded.joined(separator: "/")
         parts.queryItems = query
+        if let encodedQuery = parts.percentEncodedQuery {
+            parts.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
+        }
         guard let url = parts.url else { throw ClientError.invalidResource }
         var result = URLRequest(url: url)
+        result.httpMethod = method
         result.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
         if let body {
             result.httpMethod = "POST"

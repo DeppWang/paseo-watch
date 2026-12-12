@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 
 const MAX_BODY = 256 * 1024;
 const digest = value => createHash('sha256').update(value).digest();
@@ -68,6 +69,11 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
 
   function upsert(agent, project) {
     if (typeof agent?.id !== 'string') return;
+    if (agent.archivedAt) {
+      agents.delete(agent.id);
+      forgetPermissions(agent.id);
+      return;
+    }
     const { id, title, provider, status, cwd, updatedAt, createdAt, lastUserMessageAt } = agent;
     const previous = agents.get(id);
     agents.set(id, {
@@ -127,6 +133,10 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
         break;
       case 'rpc_error':
         if (id === bootstrapID) { socket.close(); return; }
+        break;
+      case 'agent_archived':
+        agents.delete(payload.agentId);
+        forgetPermissions(payload.agentId);
         break;
       case 'cancel_agent_response':
         if (payload.agent) upsert(payload.agent);
@@ -239,8 +249,79 @@ function required(value) {
   return value;
 }
 
+function timelineEntries(entries) {
+  const visible = [];
+  for (const { seqStart, seqEnd, turnId, item } of entries ?? []) {
+    if (!item) continue;
+    const { type, text, messageId, message, name, status } = item;
+    let display;
+    if (type === 'user_message' || type === 'assistant_message') {
+      if (typeof text !== 'string' || !text.length) continue;
+      display = { type, text, messageId, turnId: item.turnId ?? turnId };
+    } else if (type === 'error') {
+      display = { type, message };
+    } else if (type === 'tool_call' && status === 'running') {
+      display = { type, name, status };
+    } else {
+      continue;
+    }
+    visible.push({ seqStart, seqEnd, item: display });
+  }
+  return visible;
+}
+
+function acceptsGzip(header) {
+  return (header ?? '').split(',').some(value => {
+    const [encoding, ...parameters] = value.trim().toLowerCase().split(';');
+    const quality = parameters.map(part => part.trim()).find(part => part.startsWith('q='));
+    return encoding.trim() === 'gzip' && (quality === undefined || Number(quality.slice(2)) > 0);
+  });
+}
+
+async function fetchTimeline(rpc, agentId, query) {
+  const limit = Number(query.get('limit') ?? 15);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 60) {
+    throw new RequestError(400, 'Invalid timeline limit.');
+  }
+  const epoch = query.get('beforeEpoch');
+  const seq = query.get('beforeSeq');
+  if ((epoch !== null || seq !== null) &&
+      (!epoch?.trim() || seq === null || !/^\d+$/.test(seq) || !Number.isSafeInteger(Number(seq)))) {
+    throw new RequestError(400, 'Invalid timeline cursor.');
+  }
+  const cursor = epoch === null ? null : { epoch, seq: Number(seq) };
+  async function load(count, before) {
+    const { payload } = await rpc('fetch_agent_timeline_request', {
+      agentId, limit: count, direction: before ? 'before' : 'tail', projection: 'projected',
+      ...(before ? { cursor: before } : {}),
+    }, ['fetch_agent_timeline_response']);
+    if (payload.error) throw new RequestError(422, 'Daemon could not load the timeline.');
+    return payload;
+  }
+
+  let page = await load(limit, cursor);
+  if (cursor && page.epoch && page.epoch !== cursor.epoch) {
+    throw new RequestError(409, 'Timeline changed. Refresh the latest messages.');
+  }
+  const status = page.agent?.status ?? null;
+  let entries = timelineEntries(page.entries);
+  for (let i = 0; i < 2 && entries.length < 6 && page.hasOlder && page.startCursor; i++) {
+    if (cursor) break; // Only the initial screen needs automatic backfill.
+    const older = await load(25, page.startCursor);
+    // Stop if the daemon cannot advance the cursor, or if the timeline was rebuilt.
+    if (older.epoch && page.epoch && older.epoch !== page.epoch) break;
+    if (older.startCursor?.epoch === page.startCursor.epoch &&
+        older.startCursor?.seq >= page.startCursor.seq) break;
+    entries = [...timelineEntries(older.entries), ...entries];
+    page = older;
+  }
+  const unique = new Map(entries.map((entry, index) => [entry.seqEnd ?? `row-${index}`, entry]));
+  return { agentId, status, entries: [...unique.values()], hasOlder: Boolean(page.hasOlder && page.startCursor),
+    oldestCursor: page.startCursor ?? null };
+}
+
 export function createGateway({
-  token, daemonURL = 'ws://127.0.0.1:6767/ws', auth, requestTimeout = 12000,
+  token, daemonURL = 'ws://127.0.0.1:6767/ws', auth, requestTimeout = 45000,
   webSocketFactory = url => new WebSocket(url),
 }) {
   if (typeof token !== 'string' || token.length < 16 || !/^[\x21-\x7e]+$/.test(token)) {
@@ -252,12 +333,23 @@ export function createGateway({
   const daemon = daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory });
 
   const rpc = (type, fields, expected) => daemon.request({ type, requestId: randomUUID(), ...fields }, expected);
-  const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, async (req, res) => {
+  const server = createServer({ requestTimeout: 60000, headersTimeout: 10000 }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     const reply = (status, value) => {
+      const json = Buffer.from(JSON.stringify(value));
+      if (json.length > 1024) {
+        res.setHeader('Vary', 'Accept-Encoding');
+        if (acceptsGzip(req.headers['accept-encoding'])) {
+          const compressed = gzipSync(json);
+          res.setHeader('Content-Encoding', 'gzip');
+          res.writeHead(status);
+          res.end(compressed);
+          return;
+        }
+      }
       res.writeHead(status);
-      res.end(JSON.stringify(value));
+      res.end(json);
     };
     try {
       const url = new URL(req.url, 'http://localhost');
@@ -282,17 +374,25 @@ export function createGateway({
         const agent = daemon.snapshot().agents.find(entry => entry.agent.id === payload.agentId)?.agent;
         return reply(201, { agentId: payload.agentId, agent });
       }
+      const archive = /^\/v1\/agents\/([^/]+)$/.exec(path);
+      if (req.method === 'DELETE' && archive) {
+        const agentId = required(decodeURIComponent(archive[1]));
+        try {
+          const { payload } = await rpc('archive_agent_request', { agentId }, ['agent_archived']);
+          if (payload.agentId !== agentId) throw new RequestError(422, 'Daemon did not confirm archive.');
+        } catch (error) {
+          if (error instanceof RequestError && error.status === 502) {
+            throw new RequestError(422, 'Daemon could not archive the agent.');
+          }
+          throw error;
+        }
+        return reply(200, { archived: true });
+      }
       const route = /^\/v1\/agents\/([^/]+)\/(timeline|messages|cancel)$/.exec(path);
       if (route) {
         const agentId = required(decodeURIComponent(route[1]));
         if (req.method === 'GET' && route[2] === 'timeline') {
-          const limit = Number(url.searchParams.get('limit') ?? 60);
-          if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new RequestError(400, 'Invalid timeline limit.');
-          const { payload } = await rpc('fetch_agent_timeline_request', {
-            agentId, limit, direction: 'tail', wholeTurns: true, projection: 'projected',
-          }, ['fetch_agent_timeline_response']);
-          if (payload.error) throw new RequestError(422, 'Daemon could not load the timeline.');
-          return reply(200, { agentId, status: payload.agent?.status ?? null, entries: payload.entries ?? [] });
+          return reply(200, await fetchTimeline(rpc, agentId, url.searchParams));
         }
         if (req.method === 'POST' && route[2] === 'messages') {
           const body = await readBody(req);

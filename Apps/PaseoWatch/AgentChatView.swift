@@ -8,22 +8,71 @@ struct AgentChatView: View {
 
     @State private var draft = ""
     @State private var isSending = false
-    private let phrases = ["继续", "总结当前进展", "跑下测试"]
+
+    private var isRunning: Bool {
+        store.agents.first(where: { $0.id == agentID })?.isRunning == true
+    }
+
+    private var chatMessages: [TimelinePreview] {
+        store.messages.filter { $0.role != .tool }
+    }
+
+    private var replyStatus: String? {
+        if isSending { return "发送中…" }
+        guard isRunning else { return nil }
+        if let tool = store.messages.last(where: { $0.role == .tool }) {
+            let prefix = "Running "
+            let name = tool.text.hasPrefix(prefix) ? String(tool.text.dropFirst(prefix.count)) : tool.text
+            return "正在执行 " + name + "…"
+        }
+        return "正在回答…"
+    }
 
     var body: some View {
         ScrollViewReader { scroll in
             List {
-                ForEach(store.messages) { message in
+                if store.hasOlderMessages {
+                    Button {
+                        Task { await store.loadOlderMessages(agentId: agentID) }
+                    } label: {
+                        if store.isLoadingOlderMessages {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Label("加载更早消息", systemImage: "arrow.up")
+                                .font(.caption2)
+                        }
+                    }
+                    .disabled(store.isLoadingOlderMessages)
+                }
+                ForEach(chatMessages) { message in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(label(for: message.role))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                        Text(message.text)
-                            .font(.footnote)
+                        if message.role == .assistant || message.role == .user {
+                            MarkdownMessage(text: message.text)
+                        } else {
+                            Text(verbatim: message.text).font(.footnote)
+                        }
                     }
                 }
 
-                if store.messages.isEmpty {
+                if let replyStatus {
+                    HStack(alignment: .center, spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .accessibilityHidden(true)
+                        Text(verbatim: replyStatus)
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .padding(8)
+                    .background(Color.accentColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor.opacity(0.65))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                } else if chatMessages.isEmpty {
                     Text("No recent messages.").foregroundStyle(.secondary)
                 }
 
@@ -31,17 +80,14 @@ struct AgentChatView: View {
                     .accessibilityHidden(true)
 
                 Section {
-                    TextField("Message", text: $draft)
+                    TextField("输入或听写…", text: $draft)
                         .onSubmit { send(draft, clearDraft: true) }
-                    Button("Send", systemImage: "arrow.up.circle.fill") { send(draft, clearDraft: true) }
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    ForEach(phrases, id: \.self) { phrase in
-                        Button(phrase) { send(phrase) }
-                    }
+                    Button("继续") { send("继续") }
+                    Button("commit") { send("commit") }
                 }
                 .disabled(!store.isConnected || isSending)
 
-                if store.agents.first(where: { $0.id == agentID })?.isRunning == true {
+                if isRunning {
                     Button(role: .destructive) {
                         Task { await store.stopAgent(agentId: agentID) }
                     } label: {
@@ -51,11 +97,28 @@ struct AgentChatView: View {
                     .disabled(!store.isConnected)
                 }
             }
-            .onChange(of: store.messages) { _, messages in
-                if !messages.isEmpty { scroll.scrollTo("latest", anchor: .bottom) }
+            .onChange(of: isSending) { _, sending in
+                if sending { scroll.scrollTo("latest", anchor: .bottom) }
+            }
+            .onChange(of: chatMessages) { previous, messages in
+                if let first = previous.first, first.id != messages.first?.id,
+                   previous.last?.id == messages.last?.id {
+                    scroll.scrollTo(first.id, anchor: .top)
+                } else if !messages.isEmpty {
+                    scroll.scrollTo("latest", anchor: .bottom)
+                }
             }
         }
         .navigationTitle(title)
+        .toolbar {
+            if isRunning {
+                ToolbarItem(placement: .primaryAction) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("正在回答")
+                }
+            }
+        }
         .task { store.openTimeline(agentId: agentID) }
         .onDisappear { store.closeTimeline(agentId: agentID) }
     }
@@ -76,5 +139,43 @@ struct AgentChatView: View {
             defer { isSending = false }
             if await store.sendMessage(agentId: agentID, text: text), clearDraft, draft == text { draft = "" }
         }
+    }
+}
+
+private struct MarkdownMessage: View {
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ForEach(Array(WatchMarkdown.blocks(text).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .paragraph(let line):
+                    inline(line)
+                case .heading(let line, let level):
+                    inline(line).font(level <= 2 ? .headline : .footnote).bold()
+                case .listItem(let line, let marker):
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(verbatim: marker).foregroundStyle(.secondary)
+                        inline(line)
+                    }
+                case .code(let line):
+                    Text(verbatim: line)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                        .background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+        }
+        .font(.footnote)
+        .environment(\.openURL, OpenURLAction { url in
+            ["https", "http"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+        })
+    }
+
+    private func inline(_ line: String) -> Text {
+        if let rendered = WatchMarkdown.inline(line) { return Text(rendered) }
+        return Text(verbatim: line)
     }
 }

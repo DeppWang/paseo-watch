@@ -4,7 +4,6 @@ import SwiftUI
 @main
 struct PaseoWatchApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var sync = PairingSync()
     @State private var store = PaseoWatchStore()
     @State private var showPermission = false
 
@@ -15,11 +14,6 @@ struct PaseoWatchApp: App {
             }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 if phase == .active { store.becameActive() }
-            }
-            .onChange(of: sync.incomingPairing, initial: true) { _, link in
-                #if os(watchOS)
-                if let link { sync.finishPairing(link, saved: store.pair(with: link.text)) }
-                #endif
             }
             .onChange(of: store.permissions.first?.id) { _, id in
                 showPermission = id != nil

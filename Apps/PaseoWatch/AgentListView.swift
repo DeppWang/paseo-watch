@@ -11,28 +11,30 @@ struct AgentListView: View {
 
     var body: some View {
         List {
-            if store.usesGateway {
-                Label("HTTPS Gateway", systemImage: "lock.shield")
-                    .font(.caption2)
+            HStack(spacing: 5) {
+                Circle().fill(connectionColor).frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Text("HTTPS · " + connectionLabel)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Button {
+                    Task { await store.refreshAgents() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .accessibilityLabel("Refresh connection")
+                }
+                .buttonStyle(.borderless)
             }
+            .font(.caption2)
+
             switch store.state {
             case .unconfigured:
                 Text("Set PASEO_WATCH_GATEWAY_URL and PASEO_WATCH_GATEWAY_TOKEN in your local Xcode scheme.")
                     .font(.caption2)
-                #if targetEnvironment(simulator)
-                Text("For direct testing, set PASEO_WATCH_RELAY_URI in the Xcode scheme.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                #endif
-            case .connecting:
-                ProgressView("Connecting…")
-                Button("Reconnect") { store.reconnect() }
-            case .connected:
-                Label("Online", systemImage: "checkmark.circle")
-                    .foregroundStyle(.green)
             case .failed(let message):
                 Text(message).font(.footnote)
-                Button("Reconnect", systemImage: "arrow.clockwise") { store.reconnect() }
+            case .connecting, .connected:
+                EmptyView()
             }
 
             if let request = store.permissions.first {
@@ -58,6 +60,14 @@ struct AgentListView: View {
                                 .lineLimit(1)
                         }
                     }
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    Button(role: .destructive) {
+                        Task { await store.archiveAgent(agentId: agent.id) }
+                    } label: {
+                        Label("Archive", systemImage: "trash")
+                    }
+                    .disabled(!store.isConnected)
                 }
             }
         }
@@ -91,6 +101,24 @@ struct AgentListView: View {
     private func openCreatedAgent() {
         chatDestination = createdAgentID
         createdAgentID = nil
+    }
+
+    private var connectionLabel: String {
+        switch store.state {
+        case .connected: "Online"
+        case .connecting: "Connecting"
+        case .failed: "Offline"
+        case .unconfigured: "Not configured"
+        }
+    }
+
+    private var connectionColor: Color {
+        switch store.state {
+        case .connected: .green
+        case .connecting: .yellow
+        case .failed: .red
+        case .unconfigured: .gray
+        }
     }
 
     private func statusColor(_ status: String) -> Color {

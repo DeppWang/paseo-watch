@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { Readable } from 'node:stream';
+import { gunzipSync } from 'node:zlib';
 import { createGateway } from './server.mjs';
 
 const TOKEN = 'local-test-token-0123456789';
@@ -48,16 +49,42 @@ function respond(packet, requests, send, top) {
       if (message.initialPrompt === 'reject') {
         send('status', { status: 'agent_create_failed', requestId, error: 'test failure' });
       } else {
-        send('status', { status: 'agent_created', requestId, agentId: 'new', agent: agent('new', '2026-01-04T00:00:00Z') });
+        send('status', { status: 'agent_created', requestId, agentId: 'new', agent: agent('new', '2026-01-04T00:00:00Z', [{ id: 'p2', name: 'Shell' }]) });
       }
       break;
-    case 'fetch_agent_timeline_request':
-      send('fetch_agent_timeline_response', { requestId, agentId, agent: { status: 'running' }, entries: [
-        { seqEnd: 4, item: { type: 'assistant_message', text: 'Done' } },
-      ] });
+    case 'fetch_agent_timeline_request': {
+      const epoch = 'test+epoch';
+      const current = message.cursor?.seq;
+      let entries;
+      let startCursor;
+      let hasOlder;
+      if (agentId === 'gzip') {
+        entries = [{ seqStart: 4, seqEnd: 4, item: { type: 'assistant_message', text: 'Compressible '.repeat(180) } }];
+        hasOlder = false;
+      } else if (current === undefined) {
+        entries = [
+          { seqStart: 18, seqEnd: 18, item: { type: 'reasoning', text: 'private thinking' } },
+          { seqStart: 19, seqEnd: 19, item: { type: 'tool_call', status: 'completed', output: 'discarded' } },
+          { seqStart: 20, seqEnd: 20, item: { type: 'tool_call', status: 'running', name: 'Shell', input: 'private', output: 'private' } },
+          { seqStart: 21, seqEnd: 21, turnId: 'turn', item: { type: 'assistant_message', text: 'Done', messageId: 'message', input: 'discarded' } },
+        ];
+        startCursor = { epoch, seq: 18 };
+        hasOlder = true;
+      } else {
+        entries = [{ seqStart: current - 1, seqEnd: current - 1, item: { type: 'user_message', text: 'Older' } }];
+        startCursor = { epoch, seq: current - 1 };
+        hasOlder = current > 2;
+      }
+      send('fetch_agent_timeline_response', { requestId, agentId, agent: { status: 'running' },
+        epoch, entries, hasOlder, startCursor });
       break;
+    }
     case 'send_agent_message_request':
       send('send_agent_message_response', { requestId, accepted: true });
+      break;
+    case 'archive_agent_request':
+      if (agentId === 'missing') send('rpc_error', { requestId, error: 'missing' });
+      else send('agent_archived', { requestId, agentId, archivedAt: '2026-01-05T00:00:00Z' });
       break;
     case 'cancel_agent_request':
       send('cancel_agent_response', { requestId, error: null });
@@ -94,18 +121,18 @@ function inProcessDaemon() {
   };
 }
 
-function inProcessRequest(server, path, body, token) {
+function inProcessRequest(server, path, body, token, method, encoding) {
   return new Promise(resolve => {
     const req = Object.assign(Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))]), {
-      url: '/v1/' + path, method: body === undefined ? 'GET' : 'POST',
-      headers: token ? { authorization: 'Bearer ' + token } : {},
+      url: '/v1/' + path, method,
+      headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), 'accept-encoding': encoding },
     });
     const headers = new Headers();
     const res = {
       writable: true, status: 0, headers,
       setHeader(name, value) { headers.set(name, value); },
       writeHead(status) { this.status = status; },
-      end(data) { resolve({ status: this.status, headers, json: () => JSON.parse(data) }); },
+      end(data) { resolve({ status: this.status, headers, json: () => JSON.parse(headers.get('content-encoding') === 'gzip' ? gunzipSync(data) : data) }); },
     };
     server.emit('request', req, res);
   });
@@ -171,15 +198,16 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
     mock.close();
   });
   const port = mock.port ? await listen(gateway) : undefined;
-  async function call(path, { body, token = TOKEN, status = 200 } = {}) {
+  async function call(path, { body, token = TOKEN, status = 200, method = body === undefined ? "GET" : "POST", encoding = "identity", withHeaders = false } = {}) {
     const response = port ? await fetch('http://127.0.0.1:' + port + '/v1/' + path, {
-      method: body === undefined ? 'GET' : 'POST',
-      headers: token ? { Authorization: 'Bearer ' + token } : {},
+      method,
+      headers: { ...(token ? { Authorization: 'Bearer ' + token } : {}), 'Accept-Encoding': encoding },
       body: body === undefined ? undefined : JSON.stringify(body),
-    }) : await inProcessRequest(gateway, path, body, token);
+    }) : await inProcessRequest(gateway, path, body, token, method, encoding);
     assert.equal(response.status, status);
     assert.equal(response.headers.get('cache-control'), 'no-store');
-    return response.json();
+    const data = await response.json();
+    return withHeaders ? { data, headers: response.headers } : data;
   }
   await t.test('401 for missing and incorrect tokens', async () => {
     for (const token of ['', 'incorrect']) assert.deepEqual(await call('snapshot', { token, status: 401 }), { error: 'Unauthorized.' });
@@ -211,10 +239,37 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
     assert.deepEqual(mock.requests.at(-1).config, { cwd: '/tmp/work', provider: 'codex' });
     await call('agents', { body: { ...body, initialPrompt: 'reject' }, status: 422 });
   });
-  await t.test('projected timeline', async () => {
-    assert.equal((await call('agents/a/timeline?limit=60')).entries[0].seqEnd, 4);
-    assert.equal(mock.requests.at(-1).wholeTurns, true);
-    assert.equal(mock.requests.at(-1).projection, 'projected');
+  await t.test('timeline is trimmed and a sparse tail backfills twice', async () => {
+    const offset = mock.requests.length;
+    const page = await call('agents/a/timeline');
+    assert.deepEqual(page.entries.map(entry => entry.seqEnd), [16, 17, 20, 21]);
+    assert.deepEqual(page.entries[2].item, { type: 'tool_call', status: 'running', name: 'Shell' });
+    assert.deepEqual(page.entries[3].item, { type: 'assistant_message', text: 'Done', messageId: 'message', turnId: 'turn' });
+    assert.deepEqual(page.oldestCursor, { epoch: 'test+epoch', seq: 16 });
+    assert.equal(page.hasOlder, true);
+    const requests = mock.requests.slice(offset);
+    assert.deepEqual(requests.map(item => [item.direction, item.limit]), [['tail', 15], ['before', 25], ['before', 25]]);
+    assert.ok(requests.every(item => item.wholeTurns === undefined && item.projection === 'projected'));
+  });
+  await t.test('before cursor forwards one bounded request and validates inputs', async () => {
+    const offset = mock.requests.length;
+    const page = await call('agents/a/timeline?limit=60&beforeEpoch=test%2Bepoch&beforeSeq=16');
+    assert.equal(page.entries[0].seqEnd, 15);
+    assert.equal(mock.requests.length, offset + 1);
+    assert.equal(mock.requests.at(-1).direction, 'before');
+    assert.deepEqual(mock.requests.at(-1).cursor, { epoch: 'test+epoch', seq: 16 });
+    await call('agents/a/timeline?limit=61', { status: 400 });
+    await call('agents/a/timeline?beforeSeq=16', { status: 400 });
+  });
+  await t.test('gzip is negotiated only for larger payloads when accepted', async () => {
+    const zipped = await call('agents/gzip/timeline', { encoding: 'gzip, br', withHeaders: true });
+    assert.equal(zipped.headers.get('content-encoding'), 'gzip');
+    assert.equal(zipped.headers.get('vary'), 'Accept-Encoding');
+    assert.equal(zipped.data.entries[0].item.text, 'Compressible '.repeat(180));
+    const refused = await call('agents/gzip/timeline', { encoding: 'gzip;q=0', withHeaders: true });
+    assert.equal(refused.headers.get('content-encoding'), null);
+    const small = await call('agents/a/timeline', { encoding: 'gzip', withHeaders: true });
+    assert.equal(small.headers.get('content-encoding'), null);
   });
   await t.test('message', async () => {
     assert.deepEqual(await call('agents/a/messages', { body: { text: 'hello', messageId: 'm' } }), { accepted: true });
@@ -225,7 +280,16 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
   });
   await t.test('permission resolves and leaves snapshot', async () => {
     assert.deepEqual(await call('permissions/p1', { body: { agentId: 'a', behavior: 'allow' } }), { resolved: true });
-    assert.deepEqual((await call('snapshot')).permissions, []);
+    assert.deepEqual((await call('snapshot')).permissions.map(item => item.request.id), ['p2']);
+  });
+  await t.test('DELETE archives the agent and discards its pending permissions', async () => {
+    await call('agents/missing', { method: 'DELETE', status: 422 });
+    assert.equal((await call('snapshot')).permissions[0].agentId, 'new');
+    assert.deepEqual(await call('agents/new', { method: 'DELETE' }), { archived: true });
+    assert.equal(mock.requests.at(-1).type, 'archive_agent_request');
+    const snapshot = await call('snapshot');
+    assert.equal(snapshot.agents.some(entry => entry.agent.id === 'new'), false);
+    assert.deepEqual(snapshot.permissions, []);
   });
   await t.test('oversize body gets 413', async () => {
     await call('agents/a/messages', { body: { text: 'x'.repeat(256 * 1024), messageId: 'm' }, status: 413 });
