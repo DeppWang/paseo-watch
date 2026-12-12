@@ -31,6 +31,7 @@ public actor RelaySecureChannel {
     private var sender: NoiseCipherState?
     private var receiver: NoiseCipherState?
     private var isReceiving = false
+    private var handshakeRetryError: (any Error)?
     private var handshakeRetry: Task<Void, Never>?
     private var sendTail: Task<Void, Error>?
     private var pendingSends = 0
@@ -94,6 +95,7 @@ public actor RelaySecureChannel {
                     }
                 } catch {
                     if !Task.isCancelled, state == .handshaking {
+                        handshakeRetryError = error
                         await close(code: 4002)
                     }
                 }
@@ -126,7 +128,7 @@ public actor RelaySecureChannel {
                 throw CancellationError()
             }
             await close(code: 4002)
-            throw error
+            throw handshakeRetryError ?? error
         }
     }
 

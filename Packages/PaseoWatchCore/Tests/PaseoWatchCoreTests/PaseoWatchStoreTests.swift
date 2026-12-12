@@ -8,6 +8,23 @@ final class PaseoWatchStoreTests: XCTestCase {
     typealias Wire = PaseoWireMessages
 
     @MainActor
+    func testRelayConnectFailureShowsSafeNetworkDiagnostic() async throws {
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        let transport = MockRelay(key: key, mode: .networkFailure)
+        let store = PaseoWatchStore(storage: MemoryHosts(), factory: MockConnectionFactory(transport: transport))
+        defer { store.disconnect() }
+        let publicKey = key.publicKey.rawRepresentation.base64EncodedString().replacingOccurrences(of: "+", with: "%2B")
+        XCTAssertTrue(store.pair(with: "relay://relay.example:443/private-server?key=\(publicKey)&security=protected&password=sample-secret"))
+        try await wait { if case .failed = store.state { return true }; return false }
+        guard case .failed(let message) = store.state else { return XCTFail("Expected connection failure.") }
+        XCTAssertTrue(message.contains("wss://relay.example:443"))
+        XCTAssertTrue(message.contains("URLError -1005"))
+        XCTAssertFalse(message.contains("sample-secret"))
+        XCTAssertFalse(message.contains("private-server"))
+        XCTAssertFalse(message.contains(publicKey))
+    }
+
+    @MainActor
     func testRelayStoreFlowThroughEncryptedTransport() async throws {
         let key = Curve25519.KeyAgreement.PrivateKey()
         let transport = MockRelay(key: key, mode: .storeFlow)

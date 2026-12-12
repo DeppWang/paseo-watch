@@ -81,6 +81,13 @@ final class RelayCoreTests: XCTestCase {
         }
     }
 
+    func testURLSessionConfigurationAllowsExpensiveAndConstrainedNetworks() {
+        let configuration = URLSessionRelayWebSocketTransport.configuration()
+        XCTAssertTrue(configuration.allowsExpensiveNetworkAccess)
+        XCTAssertTrue(configuration.allowsConstrainedNetworkAccess)
+        XCTAssertFalse(configuration.waitsForConnectivity)
+    }
+
     func testURLSessionTransportIsSuspendedWithLargerMessageLimit() throws {
         let url = try XCTUnwrap(URL(string: "wss://relay.example:443/ws"))
         let task = URLSession.shared.webSocketTask(with: url)

@@ -31,6 +31,7 @@ public final class PaseoWatchStore {
     public private(set) var workspaceError: String?
     public private(set) var agentCreationError: String?
     public var actionError: String?
+    public private(set) var usesGateway = false
 
     public var isConnected: Bool {
         if case .connected = state { return true }
@@ -56,6 +57,12 @@ public final class PaseoWatchStore {
         let timeoutTask: Task<Void, Never>
     }
 
+    @ObservationIgnored private let gatewayStorage: (any GatewayConfigurationStorage)?
+    @ObservationIgnored private let gatewayFactory: @Sendable (GatewayConfig) -> any GatewayClient
+    @ObservationIgnored private var gateway: (any GatewayClient)?
+    @ObservationIgnored private var gatewayConnectTask: Task<Void, Never>?
+    @ObservationIgnored private var gatewaySnapshotTask: Task<Void, Never>?
+    @ObservationIgnored private var gatewayLoadingSnapshot = false
     @ObservationIgnored private let storage: any HostConfigStorage
     @ObservationIgnored private let factory: any PaseoWatchConnectionFactory
     @ObservationIgnored private let heartbeatInterval: Duration
@@ -85,8 +92,16 @@ public final class PaseoWatchStore {
         factory: any PaseoWatchConnectionFactory = RelayWatchConnectionFactory(),
         heartbeatInterval: Duration = .seconds(20),
         foregroundProbeTimeout: Duration = .seconds(5),
-        workspaceRequestTimeout: Duration = .seconds(60)
+        workspaceRequestTimeout: Duration = .seconds(60),
+        gatewayStorage: (any GatewayConfigurationStorage)? = nil,
+        gatewayFactory: @escaping @Sendable (GatewayConfig) -> any GatewayClient = { GatewayHTTPClient(config: $0) }
     ) {
+        #if os(watchOS)
+        self.gatewayStorage = gatewayStorage ?? GatewayConfigStore()
+        #else
+        self.gatewayStorage = gatewayStorage
+        #endif
+        self.gatewayFactory = gatewayFactory
         self.storage = storage
         self.factory = factory
         self.heartbeatInterval = heartbeatInterval
@@ -95,6 +110,10 @@ public final class PaseoWatchStore {
     }
 
     public func becameActive() {
+        if gateway != nil {
+            refreshGatewayInBackground()
+            return
+        }
         guard isConnected, let connection else {
             if state != .connecting { reconnect() }
             return
@@ -116,6 +135,19 @@ public final class PaseoWatchStore {
 
     public func reconnect() {
         disconnect()
+        do {
+            if let config = try gatewayStorage?.load() {
+                usesGateway = true
+                gateway = gatewayFactory(config)
+                state = .connecting
+                refreshGatewayInBackground()
+                return
+            }
+        } catch {
+            // A configured gateway must not leak requests to a different backend.
+            state = .failed(message: "Could not load or save HTTPS Gateway settings.")
+            return
+        }
         do {
             guard let config = try storage.load() else { return }
             connect(config)
@@ -146,6 +178,11 @@ public final class PaseoWatchStore {
     }
 
     private func reconnectIfNeededAfterPairing() {
+        if gateway != nil { return }
+        if gatewayStorage != nil {
+            reconnect()
+            return
+        }
         do {
             guard let effective = try storage.load() else { return }
             if host == effective, isConnected || state == .connecting { return }
@@ -159,6 +196,17 @@ public final class PaseoWatchStore {
 
     public func disconnect() {
         generation = UUID()
+        gatewayConnectTask?.cancel()
+        gatewaySnapshotTask?.cancel()
+        gatewayConnectTask = nil
+        gatewaySnapshotTask = nil
+        gatewayLoadingSnapshot = false
+        if usesGateway {
+            isLoadingWorkspaces = false
+            isCreatingAgent = false
+        }
+        gateway = nil
+        usesGateway = false
         connectionTask?.cancel()
         heartbeatTask?.cancel()
         foregroundProbe?.cancel()
@@ -187,6 +235,10 @@ public final class PaseoWatchStore {
     }
 
     public func refreshAgents() async {
+        if let gateway {
+            await refreshGateway(gateway)
+            return
+        }
         guard isConnected, agentsRequestID == nil, !isRefreshingAgents else { return }
         let id = UUID().uuidString
         _ = await requestReply(.fetchActiveAgents(requestID: id, subscribe: false), id: id, kind: .agents)
@@ -298,7 +350,7 @@ public final class PaseoWatchStore {
                 }
             } catch {
                 if !Task.isCancelled {
-                    self?.connectionLost("Relay connection ended. Try reconnecting.", token: token)
+                    self?.connectionLost(error, token: token)
                 }
             }
             await session.close()
@@ -413,12 +465,16 @@ public final class PaseoWatchStore {
                     try await session.ping()
                 }
             } catch {
-                if !Task.isCancelled { self?.connectionLost("Relay connection lost. Try reconnecting.", token: token) }
+                if !Task.isCancelled { self?.connectionLost(error, token: token) }
             }
         }
     }
 
     private func updateTimelineSubscription() {
+        if let gateway {
+            startGatewayTimeline(gateway)
+            return
+        }
         guard isConnected, let session = connection else { return }
         let selected = activeAgentID
         let selection = timelineSelection
@@ -531,6 +587,7 @@ public final class PaseoWatchStore {
         _ request: PaseoWireMessages.Request, id: String, kind: RequestKind
     ) async -> Object? {
         guard !Task.isCancelled else { return nil }
+        if let gateway { return await gatewayReply(gateway, request, kind: kind) }
         guard isConnected, let connection else {
             setRequestError("Connect to Relay first.", kind: kind)
             return nil
@@ -596,6 +653,7 @@ public final class PaseoWatchStore {
     }
 
     private func send(_ request: PaseoWireMessages.Request) async -> Bool {
+        if let gateway { return await sendGateway(gateway, request) }
         guard isConnected, let connection else {
             actionError = "Connect to Relay first."
             return false
@@ -619,12 +677,178 @@ public final class PaseoWatchStore {
         return reason.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
     }
 
-    private func connectionLost(_ message: String, token: UUID) {
+    private func refreshGatewayInBackground() {
+        guard gatewayConnectTask == nil, let gateway else { return }
+        let token = generation
+        gatewayConnectTask = Task { [weak self] in
+            await self?.refreshGateway(gateway)
+            guard let self, self.generation == token else { return }
+            self.gatewayConnectTask = nil
+        }
+    }
+
+    private func refreshGateway(_ gateway: any GatewayClient) async {
+        guard !gatewayLoadingSnapshot else { return }
+        gatewayLoadingSnapshot = true
+        let token = generation
+        defer { if generation == token { gatewayLoadingSnapshot = false } }
+        do {
+            let snapshot = try await gateway.request(.snapshot)
+            guard generation == token, !Task.isCancelled else { return }
+            guard snapshot["connected"] == .bool(true), let serverID = snapshot["serverId"]?.string else {
+                state = .failed(message: "HTTPS Gateway is online. The Paseo daemon is offline.")
+                return
+            }
+            guard let entries = snapshot["agents"]?.array, let requests = snapshot["permissions"]?.array else {
+                throw GatewayHTTPClient.ClientError.invalidResponse
+            }
+            let reopening = !isConnected
+            agentEntries = []
+            permissions = []
+            mergeAgentList(["entries": .array(entries)])
+            for payload in requests.compactMap(\.object) {
+                if let id = payload["agentId"]?.string, let request = payload["request"]?.object {
+                    enqueuePermission(request, agentID: id)
+                }
+            }
+            state = .connected(serverId: serverID)
+            scheduleGatewayPolling(gateway, token: token)
+            if let id = activeAgentID, timelineTask == nil,
+               reopening || agentEntries.contains(where: { $0.id == id && $0.isRunning }) {
+                startGatewayTimeline(gateway)
+            }
+        } catch {
+            guard generation == token, !Task.isCancelled else { return }
+            state = .failed(message: gatewayError(error))
+        }
+    }
+
+    private func scheduleGatewayPolling(_ gateway: any GatewayClient, token: UUID) {
+        guard gatewaySnapshotTask == nil, agentEntries.contains(where: \.isRunning) else { return }
+        gatewaySnapshotTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { break }
+                guard let self, self.generation == token, self.isConnected,
+                      self.agentEntries.contains(where: \.isRunning) else { break }
+                await self.refreshGateway(gateway)
+            }
+            if self?.generation == token { self?.gatewaySnapshotTask = nil }
+        }
+    }
+
+    private func startGatewayTimeline(_ gateway: any GatewayClient) {
+        timelineTask?.cancel()
+        timelineTask = nil
+        guard let id = activeAgentID else { return }
+        let token = generation
+        let selection = timelineSelection
+        timelineTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let page = try await gateway.request(.timeline(agentId: id))
+                    guard let self, self.generation == token, self.timelineSelection == selection,
+                          !Task.isCancelled else { return }
+                    guard page["agentId"]?.string == id, page["entries"]?.array != nil else {
+                        throw GatewayHTTPClient.ClientError.invalidResponse
+                    }
+                    self.timeline.applyPage(page)
+                    self.messages = self.timeline.messages
+                    let running = page["status"]?.string.map { $0 == "running" }
+                        ?? self.agentEntries.contains { $0.id == id && $0.isRunning }
+                    if !running { break }
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    if !Task.isCancelled, let self, self.generation == token,
+                       self.timelineSelection == selection { self.actionError = self.gatewayError(error) }
+                    break
+                }
+            }
+            if let self, self.generation == token, self.timelineSelection == selection, !Task.isCancelled {
+                self.timelineTask = nil
+            }
+        }
+    }
+
+    private func gatewayReply(
+        _ gateway: any GatewayClient, _ request: PaseoWireMessages.Request, kind: RequestKind
+    ) async -> Object? {
+        guard isConnected else {
+            setRequestError("HTTPS Gateway is offline.", kind: kind)
+            return nil
+        }
+        let operation: GatewayRequest
+        switch request {
+        case .fetchWorkspaces:
+            operation = .workspaces
+            isLoadingWorkspaces = true
+        case .createAgent(_, let id, let prompt, let config):
+            guard let cwd = config["cwd"]?.string, let provider = config["provider"]?.string else { return nil }
+            operation = .create(workspaceId: id, cwd: cwd, provider: provider, prompt: prompt)
+            isCreatingAgent = true
+        default: return nil
+        }
+        let token = generation
+        defer {
+            if generation == token {
+                if kind == .load { isLoadingWorkspaces = false }
+                if kind == .create { isCreatingAgent = false }
+            }
+        }
+        do {
+            var result = try await gateway.request(operation)
+            guard generation == token, !Task.isCancelled else { return nil }
+            if case .workspaces = operation { result["entries"] = result["workspaces"] }
+            if case .create = operation {
+                // The new agent may already be running by the time the POST returns.
+                refreshGatewayInBackground()
+            }
+            return result
+        } catch {
+            if generation == token, !Task.isCancelled { setRequestError(gatewayError(error), kind: kind) }
+            return nil
+        }
+    }
+
+    private func sendGateway(_ gateway: any GatewayClient, _ request: PaseoWireMessages.Request) async -> Bool {
+        guard isConnected else {
+            actionError = "HTTPS Gateway is offline."
+            return false
+        }
+        let operation: GatewayRequest
+        switch request {
+        case .sendAgentMessage(_, let id, let text, let message):
+            operation = .message(agentId: id, text: text, messageId: message)
+        case .cancelAgent(_, let id): operation = .cancel(agentId: id)
+        case .agentPermissionResponse(let id, let requestID, let behavior, _):
+            operation = .permission(requestId: requestID, agentId: id, behavior: behavior)
+        default: return false
+        }
+        let token = generation
+        do {
+            _ = try await gateway.request(operation)
+            guard generation == token, !Task.isCancelled else { return false }
+            refreshGatewayInBackground()
+            if activeAgentID != nil { startGatewayTimeline(gateway) }
+            return true
+        } catch {
+            if generation == token, !Task.isCancelled { actionError = gatewayError(error) }
+            return false
+        }
+    }
+
+    private func gatewayError(_ error: any Error) -> String {
+        (error as? GatewayHTTPClient.ClientError)?.errorDescription ?? "HTTPS Gateway request failed."
+    }
+
+    private func connectionLost(_ error: any Error, token: UUID) {
         guard generation == token else { return }
+        let endpoint = RelayConnectionDiagnostic.authority(host?.relay.webSocketURL)
+        let details = endpoint + " · " + RelayConnectionDiagnostic.describe(error)
+        RelayConnectionDiagnostic.logger.error("Relay connection ended · \(details, privacy: .public)")
         if foregroundProbe != nil {
             reconnect()
         } else {
-            fail(message, token: token)
+            fail("Relay connection ended. Try reconnecting.\n" + details, token: token)
         }
     }
 

@@ -11,9 +11,14 @@ struct AgentListView: View {
 
     var body: some View {
         List {
+            if store.usesGateway {
+                Label("HTTPS Gateway", systemImage: "lock.shield")
+                    .font(.caption2)
+            }
             switch store.state {
             case .unconfigured:
-                Text("Paste a pairing link in Paseo on your iPhone.")
+                Text("Set PASEO_WATCH_GATEWAY_URL and PASEO_WATCH_GATEWAY_TOKEN in your local Xcode scheme.")
+                    .font(.caption2)
                 #if targetEnvironment(simulator)
                 Text("For direct testing, set PASEO_WATCH_RELAY_URI in the Xcode scheme.")
                     .font(.caption2)

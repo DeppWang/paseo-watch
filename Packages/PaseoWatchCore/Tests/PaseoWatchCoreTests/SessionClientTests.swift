@@ -298,7 +298,7 @@ final class SessionClientTests: XCTestCase {
 }
 
 actor MockRelay: RelayWebSocketTransport {
-    enum Mode { case normal, legacy, retry, invalidParameters, invalidRecord, rejectHello, noReady, base64Reply, blockedWrite, storeFlow, silentPing, failedPing }
+    enum Mode { case normal, legacy, retry, invalidParameters, invalidRecord, rejectHello, noReady, base64Reply, blockedWrite, storeFlow, silentPing, failedPing, networkFailure }
 
     private let mode: Mode
     private var noise: NoiseNK
@@ -334,6 +334,7 @@ actor MockRelay: RelayWebSocketTransport {
     }
 
     func send(_ frame: RelayWebSocketFrame) async throws {
+        if mode == .networkFailure { throw URLError(.networkConnectionLost) }
         if case .text(let text) = frame, text.hasPrefix("{") {
             try receiveHello(text)
             return
