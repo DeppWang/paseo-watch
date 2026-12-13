@@ -4,6 +4,14 @@
 
 独立、自托管的 Apple Watch 客户端，让你随时查看本地 Paseo 编程 Agent 的进展、发送追问和处理权限审批。
 
+## 界面截图
+
+Agent 列表截自 Apple Watch SE 模拟器。聊天图为使用示例数据渲染的预览。
+
+| Agent 列表 | Agent 对话 |
+| --- | --- |
+| <img src="docs/screenshots/agents.png" width="208" alt="Agent 列表"> | <img src="docs/screenshots/chat.png" width="208" alt="Agent 对话"> |
+
 ## 功能
 
 - 独立手表 App（`WKWatchOnly`），支持 watchOS 10 及以上版本。

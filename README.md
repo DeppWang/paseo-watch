@@ -4,6 +4,14 @@ English | [简体中文](README.zh-CN.md)
 
 A standalone, self-hosted Apple Watch client for checking, following up with, and approving requests from your local Paseo coding agents.
 
+## Screenshots
+
+Agent list captured on the Apple Watch SE simulator. The chat preview uses sample data.
+
+| Agent list | Agent chat |
+| --- | --- |
+| <img src="docs/screenshots/agents.png" width="208" alt="Agent list"> | <img src="docs/screenshots/chat.png" width="208" alt="Agent chat"> |
+
 ## Features
 
 - Watch-only app (`WKWatchOnly`) for watchOS 10 or later.
