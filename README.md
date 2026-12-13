@@ -6,7 +6,7 @@ A standalone, self-hosted Apple Watch client for checking, following up with, an
 
 ## Screenshots
 
-Agent list captured on the Apple Watch SE simulator. The chat preview uses sample data.
+Rendered previews of the Agent list and chat with sample data.
 
 | Agent list | Agent chat |
 | --- | --- |
