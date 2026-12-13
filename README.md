@@ -1,34 +1,97 @@
+English | [简体中文](README.zh-CN.md)
+
 # Paseo Watch
 
-Paseo Watch shows recent agent messages and lets you send follow-ups, stop running agents, archive agents with a swipe, and respond to permissions. The standalone watch app connects through a Mac mini HTTPS gateway.
+A standalone, self-hosted Apple Watch client for checking, following up with, and approving requests from your local Paseo coding agents.
 
-Open `PaseoWatch.xcodeproj` in Xcode. The project needs no generator or external Swift dependencies. The project has one app target and requires watchOS 10 or later.
+## Features
 
-## Connect a physical Apple Watch over HTTPS
+- Watch-only app (`WKWatchOnly`) for watchOS 10 or later.
+- A live agent list with status indicators and a green unread dot when an agent finishes.
+- Start agents, dictate prompts and follow-ups, or send **继续** (Continue) and **commit** with one tap.
+- Read replies with native Markdown rendering. Swipe left to archive an agent.
+- Review permission requests from the list or chat and tap **Allow** or **Deny**.
+- Launch Paseo from circular, corner, inline, and rectangular WidgetKit complications. The rectangular widget also works in Smart Stack.
+- Load chat history on demand and open recent chats from memory. ETag/304 responses skip unchanged data, and polling pauses when the always-on display dims.
+- Local Node.js 22 gateway with zero npm dependencies.
 
-The watch uses standard HTTPS to a small gateway on your Mac mini. The gateway connects to the local Paseo daemon over WebSocket.
+## Architecture
 
-1. On the Mac mini, keep the Paseo daemon running on port 6767. With Node.js 22 installed, open a terminal in this repo and run:
+```text
+Apple Watch -- HTTPS + Bearer token --> Public HTTPS tunnel
+                                              |
+                                     HTTP 127.0.0.1:6789
+                                              |
+                                        Node.js Gateway
+                                              |
+                                  WebSocket 127.0.0.1:6767
+                                              |
+                                          Paseo daemon
+```
+
+On a physical watch, watchOS restricts low-level networking, including `URLSessionWebSocketTask`, to specific use cases. The watch app uses standard HTTPS. The gateway handles the local WebSocket connection to Paseo, so this setup needs no changes to the main Paseo repository. [Apple TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)
+
+## Quick Start
+
+1. **Start the gateway on the host.** Keep the Paseo daemon running on port 6767. With Node.js 22 installed, run this from the Paseo Watch repository:
 
    ```sh
-   export PASEO_GATEWAY_TOKEN="$(openssl rand -hex 32)"
-   printf %s "$PASEO_GATEWAY_TOKEN" | pbcopy
+   install -d -m 700 "$HOME/.paseo"
+   (umask 077; set -C; openssl rand -hex 32 > "$HOME/.paseo/watch-gateway-token")
+   export PASEO_GATEWAY_TOKEN="$(cat "$HOME/.paseo/watch-gateway-token")"
    node Gateway/server.mjs
    ```
 
-   Paste the token from your clipboard into the local Xcode scheme in step 3. The gateway listens on `127.0.0.1:6789`. It uses `PASEO_DAEMON_PASSWORD` when set, or reads `~/.paseo/local-credential`. You can override the daemon URL with `PASEO_DAEMON_URL` and the listener with `PASEO_GATEWAY_HOST` or `PASEO_GATEWAY_PORT`.
+   Generate the token file once and reuse it on later starts. The gateway listens on `127.0.0.1:6789` and reads `~/.paseo/local-credential` for daemon authentication unless `PASEO_DAEMON_PASSWORD` is set. Override the daemon URL with `PASEO_DAEMON_URL`, or the listener with `PASEO_GATEWAY_HOST` and `PASEO_GATEWAY_PORT`.
 
-2. In another terminal on the Mac mini, run `tailscale funnel 6789` and copy the HTTPS URL it prints. Funnel exposes this URL to the internet. The gateway Bearer token grants access to agent data and actions, so share it only with your own watch. See the [Tailscale Funnel command](https://tailscale.com/docs/reference/tailscale-cli/funnel) for setup and how to stop it.
+2. **Publish the gateway over HTTPS.** Run `tailscale funnel 6789` and copy the HTTPS URL it prints. With Cloudflare Tunnel, create a published application route to `http://127.0.0.1:6789` and use its public HTTPS hostname. The watch needs a direct HTTPS URL that accepts the gateway Bearer token. [Tailscale Funnel](https://tailscale.com/docs/reference/tailscale-cli/funnel) · [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/)
 
-3. In Xcode, duplicate the **PaseoWatch** scheme and leave **Shared** unchecked. Go to **Edit Scheme → Run → Arguments → Environment Variables**. Set `PASEO_WATCH_GATEWAY_URL` to the Funnel URL and `PASEO_WATCH_GATEWAY_TOKEN` to the generated token. Keep both values out of tracked files.
+3. **Run the app once on your watch.** Open `PaseoWatch.xcodeproj` and select your own signing team for both `PaseoWatch` and `PaseoWatchWidget`. If Xcode requires new bundle IDs, use a unique app ID and append `.widget` for the extension. Duplicate the `PaseoWatch` scheme as **PaseoWatch Local** and leave **Shared** unchecked. In **Edit Scheme → Run → Arguments → Environment Variables**, set `PASEO_WATCH_GATEWAY_URL` to the public HTTPS URL and `PASEO_WATCH_GATEWAY_TOKEN` to the contents of the token file. Select your physical watch and run. Once you see **HTTPS · Online**, you can launch Paseo directly from the watch. The app saves valid settings in the watch Keychain. On a compatible watch face, edit a complication slot and select **Paseo**.
 
-4. Select your physical Apple Watch and run the app once. Look for **HTTPS · Online**. The app saves valid settings in the watch Keychain so it can reconnect when launched from the watch without Xcode. Leave the Mac mini daemon, gateway, and Funnel running while you use the watch.
+## Optional: Auto-start Gateway on macOS (`launchd`)
 
-Run the local gateway tests with `node --test Gateway/server.test.mjs`.
+Save the following as `~/Library/LaunchAgents/org.paseowatch.gateway.plist`. Replace `<your-user>`, the checkout path, and the Node binary path with your own values. Find the binary path with `command -v node`. The job reads the existing token file and starts at login.
 
-## Build and test
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.paseowatch.gateway</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>token=$(cat "$HOME/.paseo/watch-gateway-token") || exit 1
+export PASEO_GATEWAY_TOKEN="$token"
+exec "/path/to/node" "/Users/&lt;your-user&gt;/path/to/paseo-watch/Gateway/server.mjs"</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>
+```
 
 ```sh
-swift test --package-path Packages/PaseoWatchCore
-xcodebuild -project PaseoWatch.xcodeproj -scheme PaseoWatch -destination 'generic/platform=watchOS Simulator' -derivedDataPath DerivedData/watch CODE_SIGNING_ALLOWED=NO build
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.paseowatch.gateway.plist"
 ```
+
+The Paseo daemon and HTTPS tunnel must also be running. If the token file is missing, create it before loading the job.
+
+## Security & Development
+
+- The gateway requires a Bearer token of at least 16 characters and compares token digests in constant time. Use the randomly generated token from the quick start. Anyone with it can read agent data and submit actions.
+- Responses use `Cache-Control: no-store`. The watch client rejects redirects, so use the final HTTPS URL. Keep port 6767 private and publish only the gateway.
+- Keep the token file and local Xcode scheme out of Git. Run the gateway and Swift tests from the repository root:
+
+  ```sh
+  node --test Gateway/server.test.mjs
+  swift test --package-path Packages/PaseoWatchCore
+  ```
+
+## License
+
+Paseo Watch is an unofficial community client maintained separately from Paseo. This repository does not currently include a license. The upstream Paseo license does not by itself license this repository.
