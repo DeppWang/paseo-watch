@@ -29,7 +29,9 @@ Apple Watch -- HTTPS + Bearer token --> 公网 HTTPS 隧道
                                        Paseo 守护进程
 ```
 
-在 Apple Watch 真机上，watchOS 只允许特定场景使用包括 `URLSessionWebSocketTask` 在内的低层网络接口。手表使用标准 HTTPS，由网关负责与本地 Paseo 守护进程建立 WebSocket 连接，因此无需修改 Paseo 主仓库。 [Apple TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)
+### 为什么需要本地网关
+
+Paseo 守护进程使用 WebSocket。在 Apple Watch 真机上，watchOS 只允许特定场景使用 `URLSessionWebSocketTask`，普通 App 无法用它直连守护进程。网关运行在 Paseo 所在的主机上，经由隧道接收手表发来的标准 HTTPS 请求，再通过本机 WebSocket 与守护进程通信，因此无需修改 Paseo 主仓库。 [Apple TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)
 
 ## 快速开始
 
@@ -94,4 +96,4 @@ Paseo 守护进程和 HTTPS 隧道也需要保持运行。如果 Token 文件不
 
 ## 许可证
 
-Paseo Watch 是独立于 Paseo 维护的非官方社区客户端。本仓库目前没有许可证文件，上游 Paseo 的许可证不会自动适用于本仓库。
+Paseo Watch 是独立于 Paseo 维护的非官方社区客户端。本仓库的原创代码采用 [MIT 许可证](LICENSE)，第三方素材仍适用其原有条款。

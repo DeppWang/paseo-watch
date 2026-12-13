@@ -29,7 +29,9 @@ Apple Watch -- HTTPS + Bearer token --> Public HTTPS tunnel
                                           Paseo daemon
 ```
 
-On a physical watch, watchOS restricts low-level networking, including `URLSessionWebSocketTask`, to specific use cases. The watch app uses standard HTTPS. The gateway handles the local WebSocket connection to Paseo, so this setup needs no changes to the main Paseo repository. [Apple TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)
+### Why a local gateway is required
+
+Paseo's daemon uses WebSocket. On a physical Apple Watch, watchOS blocks ordinary apps from using `URLSessionWebSocketTask` outside specific supported use cases, so Paseo Watch cannot connect directly to the daemon. The local gateway runs on the same host as Paseo. It accepts standard HTTPS requests from the watch through the tunnel and talks to the daemon over a local WebSocket. This setup needs no changes to the main Paseo repository. [Apple TN3135](https://developer.apple.com/documentation/technotes/tn3135-low-level-networking-on-watchos)
 
 ## Quick Start
 
@@ -94,4 +96,4 @@ The Paseo daemon and HTTPS tunnel must also be running. If the token file is mis
 
 ## License
 
-Paseo Watch is an unofficial community client maintained separately from Paseo. This repository does not currently include a license. The upstream Paseo license does not by itself license this repository.
+Paseo Watch is an unofficial community client maintained separately from Paseo. The original code in this repository is released under the [MIT License](LICENSE). Third-party assets retain their own terms.
