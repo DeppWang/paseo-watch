@@ -1,5 +1,8 @@
 public struct WorkspaceSummary: Identifiable, Equatable, Sendable {
     public let id: String
+    public let serverId: String?
+    public let hostLabel: String?
+    public var hostID: HostResourceID { .init(serverId: serverId, resourceId: id) }
     public let name: String
     public let project: String
     public let cwd: String
@@ -11,6 +14,8 @@ public struct WorkspaceSummary: Identifiable, Equatable, Sendable {
               let cwd = entry["workspaceDirectory"]?.string ?? entry["cwd"]?.string ?? entry["projectRootPath"]?.string,
               !cwd.isEmpty else { return nil }
         self.id = id
+        serverId = entry["serverId"]?.string
+        hostLabel = entry["hostLabel"]?.string
         self.name = name
         project = entry["projectDisplayName"]?.string ?? entry["project"]?.object?["projectName"]?.string ?? name
         self.cwd = cwd

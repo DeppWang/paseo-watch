@@ -8,8 +8,8 @@ struct PaseoWatchApp: App {
     @State private var store = PaseoWatchStore()
     @State private var sheet: PresentedSheet?
     @State private var deferredPermission = false
-    @State private var createdAgentID: String?
-    @State private var chatDestination: String?
+    @State private var createdAgentID: HostResourceID?
+    @State private var chatDestination: HostResourceID?
 
     private enum PresentedSheet: String, Identifiable {
         case permission, newAgent

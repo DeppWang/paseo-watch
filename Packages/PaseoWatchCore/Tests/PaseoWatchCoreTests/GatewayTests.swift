@@ -288,6 +288,59 @@ final class GatewayTests: XCTestCase {
     }
 
     @MainActor
+    func testMultiHostGroupsRoutingAndUnreadIsolation() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                       token: "test-token-multiple-hosts")
+        let mock = MultiHostGatewayMock()
+        let suite = "PaseoWatchTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                    preferences: defaults)
+        defer {
+            store.disconnect()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        store.becameActive()
+        try await wait { store.isConnected }
+        XCTAssertEqual(store.onlineHostCount, 2)
+        XCTAssertEqual(store.agentGroups.map(\.title), ["Shared", "Recent", "其他"])
+        XCTAssertEqual(store.agentGroups.first?.agents.map(\.serverId), ["air", "mini"])
+        await store.loadWorkspaces()
+        XCTAssertEqual(store.workspaces.count, 2)
+        let created = await store.createAgent(workspaceId: "w", serverId: "air", provider: "codex", prompt: "Run tests")
+        XCTAssertEqual(created, "new")
+        await mock.complete()
+        await store.refreshAgents()
+        XCTAssertTrue(store.isUnreadCompleted("same", serverId: "mini"))
+        XCTAssertTrue(store.isUnreadCompleted("same", serverId: "air"))
+        store.openTimeline(agentId: "same", serverId: "air")
+        XCTAssertTrue(store.isUnreadCompleted("same", serverId: "mini"))
+        XCTAssertFalse(store.isUnreadCompleted("same", serverId: "air"))
+        try await wait { store.messages.first?.text == "air" }
+        store.closeTimeline(agentId: "same", serverId: "air")
+        store.openTimeline(agentId: "same", serverId: "mini")
+        XCTAssertTrue(store.messages.isEmpty)
+        try await wait { store.messages.first?.text == "mini" }
+        let sent = await store.sendMessage(agentId: "same", serverId: "air", text: "Check")
+        XCTAssertTrue(sent)
+        let archived = await store.archiveAgent(agentId: "same", serverId: "air")
+        XCTAssertTrue(archived)
+        XCTAssertTrue(store.agents.contains { $0.id == "same" && $0.serverId == "mini" })
+        let operations = await mock.routedOperations
+        XCTAssertTrue(operations.contains("create:air"))
+        XCTAssertTrue(operations.contains("timeline:air"))
+        XCTAssertTrue(operations.contains("message:air"))
+        XCTAssertTrue(operations.contains("archive:air"))
+
+        let client = GatewayHTTPClient(config: config)
+        let timeline = try client.makeRequest(.timeline(agentId: "same", serverId: "air"))
+        XCTAssertEqual(timeline.url?.query, "limit=15&serverId=air")
+        let cancel = try client.makeRequest(.cancel(agentId: "same", serverId: "air"))
+        let body = try JSONDecoder().decode(PaseoWireMessages.Object.self, from: XCTUnwrap(cancel.httpBody))
+        XCTAssertEqual(body["serverId"], .string("air"))
+    }
+
+    @MainActor
     private func wait(_ condition: () -> Bool) async throws {
         for _ in 0..<100 {
             if condition() { return }
@@ -349,7 +402,7 @@ private actor GatewayMock: GatewayClient {
                 "agents": .array(archived ? [] : [.object(["agent": .object(agent)])]),
                 "permissions": pendingRequests,
             ]
-        case .timeline(_, _, let cursor):
+        case .timeline(_, _, let cursor, _):
             operations.append("timeline")
             if let cursor { requestedCursor = cursor }
             func entry(_ seq: Int64, _ text: String) -> PaseoWireMessages.Value {
@@ -375,7 +428,7 @@ private actor GatewayMock: GatewayClient {
             return ["agentId": .string("new"), "agent": .object(["id": .string("new")])]
         case .message: operations.append("message")
         case .cancel: operations.append("cancel")
-        case .archive(let id):
+        case .archive(let id, _):
             guard id == "a" else { throw GatewayHTTPClient.ClientError.http(422) }
             archived = true
             pending = false
@@ -420,4 +473,60 @@ private final class ConditionalProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+}
+
+private actor MultiHostGatewayMock: GatewayClient {
+    typealias Object = PaseoWireMessages.Object
+    var routedOperations: [String] = []
+    private var status = "running"
+    func complete() { status = "idle" }
+
+    func request(_ operation: GatewayRequest) async throws -> Object {
+        func record(_ name: String, _ serverId: String?) {
+            routedOperations.append(name + ":" + (serverId ?? "local"))
+        }
+        switch operation {
+        case .snapshot:
+            func row(_ id: String, _ host: String, _ project: String?, _ day: Int) -> PaseoWireMessages.Value {
+                var row: Object = [
+                    "serverId": .string(host), "hostLabel": .string(host),
+                    "agent": .object(["id": .string(id), "status": .string(status),
+                                      "updatedAt": .string("2026-01-0\(day)T00:00:00Z")]),
+                ]
+                if let project { row["project"] = .object(["projectName": .string(project)]) }
+                return .object(row)
+            }
+            return [
+                "serverId": .string("mini"), "connected": .bool(true),
+                "hosts": .array([.object(["online": .bool(true)]), .object(["online": .bool(true)])]),
+                "agents": .array([row("same", "mini", " Shared ", 3), row("same", "air", "Shared", 1),
+                                  row("other", "air", "Recent", 4), row("misc", "mini", nil, 2)]),
+                "permissions": .array([.object(["serverId": .string("air"), "agentId": .string("same"),
+                                                "request": .object(["id": .string("p")])])]),
+            ]
+        case .workspaces:
+            return ["workspaces": .array(["mini", "air"].map { host in
+                .object(["id": .string("w"), "serverId": .string(host),
+                         "name": .string("Shared"), "cwd": .string("/tmp/work")])
+            })]
+        case .create(_, _, _, _, let host):
+            record("create", host)
+            return ["agentId": .string("new")]
+        case .timeline(let agent, _, _, let host):
+            record("timeline", host)
+            return ["agentId": .string(agent), "status": .string(status), "entries": .array([
+                .object(["seqEnd": .integer(1), "item": .object([
+                    "type": .string("assistant_message"), "text": .string(host ?? "local"),
+                ])]),
+            ])]
+        case .message(_, _, _, let host):
+            record("message", host)
+            return [:]
+        case .archive(_, let host):
+            record("archive", host)
+            return ["archived": .bool(true)]
+        default:
+            throw GatewayHTTPClient.ClientError.invalidResource
+        }
+    }
 }

@@ -20,14 +20,13 @@ class RequestError extends Error {
   }
 }
 
-function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
+function hostSession({ send, close, discover, requestTimeout }) {
   const agents = new Map();
   const permissions = new Map();
   const pending = new Map();
   const permissionKey = (agentId, requestId) => JSON.stringify([agentId, requestId]);
-  let socket, reconnectTimer, heartbeat, bootstrapID, serverId;
-  let connected = false, stopped = false, delay = 250, pongAt = 0;
-  const clientId = randomUUID();
+  let bootstrapID, serverId;
+  let connected = false;
 
   function finish(key, error, value) {
     const waiter = pending.get(key);
@@ -48,11 +47,6 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
       try { send({ type: 'session', message }); }
       catch { finish(key, new RequestError(503, 'Could not send to daemon.')); }
     });
-  }
-
-  function send(message) {
-    if (socket?.readyState !== WebSocket.OPEN) throw new Error('Socket is closed.');
-    socket.send(JSON.stringify(message));
   }
 
   function rememberPermission(agentId, item) {
@@ -88,8 +82,7 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
 
   function handle(frame) {
     const { type, message } = frame;
-    if (type === 'pong') { pongAt = Date.now(); return; }
-    if (type === 'hello.rejected') { socket.close(); return; }
+    if (type === 'hello.rejected') { close(); return; }
     if (type !== 'session' || !message?.payload) return;
     const payload = message.payload;
     const kind = message.type === 'status' ? payload.status : message.type;
@@ -104,13 +97,13 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
             type: 'fetch_agents_request', requestId: bootstrapID, scope: 'active',
             order: 'updated_at', page: { limit: 100 }, subscribe: {},
           } });
+          discover?.();
         }
         return;
       case 'fetch_agents_response':
         if (id !== bootstrapID) return;
         for (const entry of payload.entries ?? []) upsert(entry.agent, entry.project);
         connected = true;
-        delay = 250;
         return;
       case 'agent_update':
         if (payload.kind === 'upsert') upsert(payload.agent, payload.project);
@@ -132,7 +125,7 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
         if (!agents.has(payload.agentId)) upsert(payload.agent);
         break;
       case 'rpc_error':
-        if (id === bootstrapID) { socket.close(); return; }
+        if (id === bootstrapID) { close(); return; }
         break;
       case 'agent_archived':
         agents.delete(payload.agentId);
@@ -148,16 +141,148 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
     else finish(id, null, { kind, payload });
   }
 
+  return {
+    handle, request, agents, permissions,
+    get connected() { return connected; },
+    get serverId() { return serverId; },
+    clear() {
+      connected = false;
+      bootstrapID = undefined;
+      serverId = undefined;
+      agents.clear();
+      permissions.clear();
+      for (const key of pending.keys()) finish(key, new RequestError(503, 'Daemon disconnected.'));
+    },
+    async respond(agentId, requestId, behavior) {
+      const key = permissionKey(agentId, requestId);
+      if (!connected) throw new RequestError(503, 'Daemon is offline.');
+      if (!permissions.has(key)) throw new RequestError(404, 'Permission request is no longer pending.');
+      await request({ type: 'agent_permission_response', agentId, requestId, response: { behavior } },
+        ['agent_permission_resolved'], key);
+    },
+  };
+}
+
+function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
+  let socket, heartbeat, reconnectTimer, listRequest, subscriptionId, selfLabel;
+  let stopped = false, delay = 250, pongAt = 0;
+  const clientId = randomUUID();
+  const hosts = new Map();
+  const routes = new Map();
+
+  function send(frame) {
+    if (socket?.readyState !== WebSocket.OPEN) throw new Error('Socket is closed.');
+    socket.send(JSON.stringify(frame));
+  }
+  function control(message) { send({ type: 'session', message }); }
+  function discover() {
+    listRequest = randomUUID();
+    control({ type: 'hosts.list.request', requestId: listRequest, observe: true });
+  }
+  const local = hostSession({ send, requestTimeout, discover, close: () => socket?.close() });
+
+  function drop(id, notify = true) {
+    const route = routes.get(id);
+    if (!route) return;
+    routes.delete(id);
+    clearTimeout(route.timer);
+    route.session?.clear();
+    if (notify) {
+      try { control({ type: 'hosts.route.close.request',
+        ...(route.routeId ? { routeId: route.routeId } : { scopeId: route.scopeId }) }); }
+      catch { /* Socket already closed. */ }
+    }
+  }
+
+  function open(id) {
+    const route = { requestId: randomUUID(), scopeId: randomUUID() };
+    routes.set(id, route);
+    route.timer = setTimeout(() => drop(id), requestTimeout);
+    try { control({ type: 'hosts.route.open.request', serverId: id,
+      requestId: route.requestId, scopeId: route.scopeId }); }
+    catch { drop(id, false); }
+  }
+
+  function directory(value) {
+    if (!Array.isArray(value?.hosts)) return;
+    selfLabel = value.self?.label;
+    const next = new Map(value.hosts.filter(host => host.serverId && host.serverId !== local.serverId)
+      .map(host => [host.serverId, host]));
+    for (const [id, host] of next) {
+      const wasOnline = hosts.get(id)?.enabled && hosts.get(id)?.status === 'online';
+      if (host.enabled && host.status === 'online') {
+        if (!wasOnline && !routes.has(id)) open(id);
+      } else drop(id);
+    }
+    for (const id of hosts.keys()) if (!next.has(id)) drop(id);
+    hosts.clear();
+    for (const [id, host] of next) hosts.set(id, host);
+  }
+
+  function handle(frame) {
+    if (frame.type === 'pong') { pongAt = Date.now(); return; }
+    const { type, payload } = frame.message ?? {};
+    if (frame.type === 'session' && payload) {
+      if (type === 'hosts.list.response' && payload.requestId === listRequest) {
+        subscriptionId = payload.subscriptionId;
+        directory(payload.directory);
+        return;
+      }
+      if (type === 'hosts.changed' && subscriptionId && payload.subscriptionId === subscriptionId) {
+        directory(payload.directory);
+        return;
+      }
+      if (type === 'hosts.route.open.response' || type === 'rpc_error') {
+        for (const [id, route] of routes) {
+          if (route.requestId !== payload.requestId) continue;
+          if (type === 'rpc_error') { drop(id); return; }
+          if (route.routeId || typeof payload.routeId !== 'string') return;
+          route.routeId = payload.routeId;
+          const sendInner = inner => control({ type: 'hosts.route.frame.request',
+            routeId: route.routeId, data: JSON.stringify(inner), binary: false });
+          route.send = sendInner;
+          route.session = hostSession({ send: sendInner, requestTimeout, close: () => drop(id) });
+          sendInner({ type: 'hello', clientId: route.scopeId, clientType: 'cli', protocolVersion: 1, capabilities });
+          return;
+        }
+        if (type === 'hosts.route.open.response') {
+          if (typeof payload.routeId === 'string' &&
+              ![...routes.values()].some(route => route.routeId === payload.routeId)) {
+            control({ type: 'hosts.route.close.request', routeId: payload.routeId });
+          }
+          return;
+        }
+      }
+      if (type === 'hosts.route.frame' || type === 'hosts.route.closed') {
+        for (const [id, route] of routes) {
+          if (route.routeId !== payload.subscriptionId) continue;
+          if (type === 'hosts.route.closed') drop(id, false);
+          else if (payload.binary === false && typeof payload.data === 'string') {
+            const inner = JSON.parse(payload.data);
+            if (inner.type === 'session' && inner.message?.type === 'status' &&
+                inner.message.payload?.status === 'server_info' && inner.message.payload.serverId !== id) {
+              drop(id);
+              return;
+            }
+            route.session.handle(inner);
+            if (route.session.connected) clearTimeout(route.timer);
+          }
+          return;
+        }
+      }
+    }
+    local.handle(frame);
+    if (local.connected) delay = 250;
+  }
+
   function disconnected(current) {
     if (socket !== current) return;
     socket = undefined;
-    connected = false;
-    bootstrapID = undefined;
-    serverId = undefined;
-    agents.clear();
-    permissions.clear();
     clearInterval(heartbeat);
-    for (const key of pending.keys()) finish(key, new RequestError(503, 'Daemon disconnected.'));
+    local.clear();
+    for (const id of routes.keys()) drop(id, false);
+    hosts.clear();
+    listRequest = subscriptionId = selfLabel = undefined;
     if (!stopped) {
       reconnectTimer = setTimeout(connect, delay);
       delay = Math.min(delay * 2, 15000);
@@ -165,19 +290,27 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
   }
 
   function connect() {
-    if (stopped) return;
     const current = webSocketFactory(daemonURL);
     socket = current;
     pongAt = Date.now();
     heartbeat = setInterval(() => {
-      if (Date.now() - pongAt > (connected ? 45000 : 25000)) {
+      if (Date.now() - pongAt > (local.connected ? 45000 : 25000)) {
         disconnected(current);
         current.close();
         return;
       }
-      if (connected && current.readyState === WebSocket.OPEN) {
+      if (local.connected && current.readyState === WebSocket.OPEN) {
         try { send({ type: 'ping' }); }
         catch { disconnected(current); current.close(); }
+        for (const [id, host] of hosts) {
+          if (!host.enabled || host.status !== 'online') continue;
+          const route = routes.get(id);
+          if (!route) open(id);
+          else if (route.session?.connected) {
+            try { route.send({ type: 'ping' }); }
+            catch { drop(id); }
+          }
+        }
       }
     }, 10000);
     current.addEventListener('open', () => {
@@ -187,31 +320,44 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
       if (socket !== current || typeof event.data !== 'string') return;
       try { handle(JSON.parse(event.data)); } catch { /* Ignore malformed frames. */ }
     });
-    current.addEventListener('error', () => {
-      disconnected(current);
-      current.close();
-    });
+    current.addEventListener('error', () => { disconnected(current); current.close(); });
     current.addEventListener('close', () => disconnected(current));
+  }
+
+  function directoryEntries() {
+    const result = [...hosts].map(([serverId, host]) => ({
+      serverId, label: host.label || serverId, online: routes.get(serverId)?.session?.connected === true, isSelf: false,
+    }));
+    if (local.serverId) result.unshift({ serverId: local.serverId, label: selfLabel || 'Local',
+      online: local.connected, isSelf: true });
+    return result;
+  }
+  function select(serverId) {
+    const session = serverId == null || serverId === local.serverId ? local : routes.get(serverId)?.session;
+    if (!session?.connected) throw new RequestError(503, 'Host is offline or unknown.');
+    return session;
+  }
+  function collect(field) {
+    return directoryEntries().filter(host => host.online).flatMap(host =>
+      [...select(host.serverId)[field].values()].map(value => ({
+        ...value, serverId: host.serverId, hostLabel: host.label,
+      })));
   }
 
   connect();
   return {
+    select, directoryEntries,
+    pendingPermissions: () => collect('permissions'),
     snapshot() {
-      const waiting = new Set([...permissions.values()].map(item => item.agentId));
+      const permissions = collect('permissions');
+      const key = (host, id) => JSON.stringify([host, id]);
+      const waiting = new Set(permissions.map(item => key(item.serverId, item.agentId)));
       const activity = agent => Math.max(0, ...[agent.updatedAt, agent.createdAt, agent.lastUserMessageAt]
         .map(value => Date.parse(value)).filter(Number.isFinite));
-      const sorted = [...agents.values()].sort((a, b) =>
-        Number(waiting.has(b.agent.id)) - Number(waiting.has(a.agent.id)) || activity(b.agent) - activity(a.agent));
-      return { serverId: serverId ?? null, connected, agents: sorted, permissions: [...permissions.values()] };
-    },
-    pendingPermissions: () => [...permissions.values()],
-    request,
-    async respond(agentId, requestId, behavior) {
-      const key = permissionKey(agentId, requestId);
-      if (!connected) throw new RequestError(503, 'Daemon is offline.');
-      if (!permissions.has(key)) throw new RequestError(404, 'Permission request is no longer pending.');
-      await request({ type: 'agent_permission_response', agentId, requestId, response: { behavior } },
-        ['agent_permission_resolved'], key);
+      const priority = row => Number(waiting.has(key(row.serverId, row.agent.id)));
+      const agents = collect('agents').sort((a, b) => priority(b) - priority(a) ||
+        activity(b.agent) - activity(a.agent));
+      return { serverId: local.serverId ?? null, connected: local.connected, hosts: directoryEntries(), agents, permissions };
     },
     stop() {
       stopped = true;
@@ -333,7 +479,8 @@ export function createGateway({
   const expectedToken = digest(token);
   const daemon = daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory });
 
-  const rpc = (type, fields, expected) => daemon.request({ type, requestId: randomUUID(), ...fields }, expected);
+  const rpcFor = serverId => (type, fields, expected) =>
+    daemon.select(serverId).request({ type, requestId: randomUUID(), ...fields }, expected);
   const server = createServer({ requestTimeout: 60000, headersTimeout: 10000 }, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -363,26 +510,34 @@ export function createGateway({
       if (!timingSafeEqual(digest(bearer ?? ''), expectedToken)) return reply(401, { error: 'Unauthorized.' });
       if (req.method === 'GET' && path === '/v1/snapshot') return reply(200, daemon.snapshot(), true);
       if (req.method === 'GET' && path === '/v1/workspaces') {
-        const { payload } = await rpc('fetch_workspaces_request', { page: { limit: 20 } }, ['fetch_workspaces_response']);
-        const workspaces = (payload.entries ?? []).map(({ id, name, projectDisplayName, projectRootPath, workspaceDirectory, branch }) =>
-          ({ id, name, projectDisplayName, projectRootPath, workspaceDirectory, branch }));
+        const serverId = url.searchParams.get('serverId');
+        const targets = daemon.directoryEntries().filter(host => serverId === null ? host.online : host.serverId === serverId);
+        if (serverId !== null || !targets.length) daemon.select(serverId);
+        const pages = await Promise.allSettled(targets.map(async host => {
+          const { payload } = await rpcFor(host.serverId)('fetch_workspaces_request', { page: { limit: 20 } }, ['fetch_workspaces_response']);
+          return (payload.entries ?? []).map(({ id, name, projectDisplayName, projectRootPath, workspaceDirectory, branch }) =>
+            ({ id, name, projectDisplayName, projectRootPath, workspaceDirectory, branch, serverId: host.serverId, hostLabel: host.label }));
+        }));
+        const available = pages.filter(page => page.status === 'fulfilled');
+        if (!available.length && pages.length) throw pages[0].reason;
+        const workspaces = available.flatMap(page => page.value);
         return reply(200, { workspaces });
       }
       if (req.method === 'POST' && path === '/v1/agents') {
         const body = await readBody(req);
-        const { kind, payload } = await rpc('create_agent_request', {
+        const { kind, payload } = await rpcFor(body.serverId)('create_agent_request', {
           workspaceId: required(body.workspaceId), initialPrompt: required(body.initialPrompt),
           config: { cwd: required(body.cwd), provider: required(body.provider) },
         }, ['agent_created', 'agent_create_failed']);
         if (kind === 'agent_create_failed') throw new RequestError(422, 'Daemon could not create the agent.');
-        const agent = daemon.snapshot().agents.find(entry => entry.agent.id === payload.agentId)?.agent;
+        const agent = daemon.select(body.serverId).agents.get(payload.agentId)?.agent;
         return reply(201, { agentId: payload.agentId, agent });
       }
       const archive = /^\/v1\/agents\/([^/]+)$/.exec(path);
       if (req.method === 'DELETE' && archive) {
         const agentId = required(decodeURIComponent(archive[1]));
         try {
-          const { payload } = await rpc('archive_agent_request', { agentId }, ['agent_archived']);
+          const { payload } = await rpcFor(url.searchParams.get('serverId'))('archive_agent_request', { agentId }, ['agent_archived']);
           if (payload.agentId !== agentId) throw new RequestError(422, 'Daemon did not confirm archive.');
         } catch (error) {
           if (error instanceof RequestError && error.status === 502) {
@@ -396,29 +551,29 @@ export function createGateway({
       if (route) {
         const agentId = required(decodeURIComponent(route[1]));
         if (req.method === 'GET' && route[2] === 'timeline') {
-          const timeline = await fetchTimeline(rpc, agentId, url.searchParams);
+          const timeline = await fetchTimeline(rpcFor(url.searchParams.get('serverId')), agentId, url.searchParams);
           return reply(200, { ...timeline, permissions: daemon.pendingPermissions() }, true);
         }
         if (req.method === 'POST' && route[2] === 'messages') {
           const body = await readBody(req);
-          const { payload } = await rpc('send_agent_message_request', {
+          const { payload } = await rpcFor(body.serverId)('send_agent_message_request', {
             agentId, text: required(body.text), messageId: required(body.messageId),
           }, ['send_agent_message_response']);
           if (!payload.accepted || payload.error) throw new RequestError(422, 'Daemon could not send the message.');
           return reply(200, { accepted: true });
         }
         if (req.method === 'POST' && route[2] === 'cancel') {
-          await readBody(req, true);
-          const { payload } = await rpc('cancel_agent_request', { agentId }, ['cancel_agent_response']);
+          const body = await readBody(req, true);
+          const { payload } = await rpcFor(body.serverId)('cancel_agent_request', { agentId }, ['cancel_agent_response']);
           if (payload.error) throw new RequestError(422, 'Daemon could not stop the agent.');
           return reply(200, { stopped: true });
         }
       }
       const permission = /^\/v1\/permissions\/([^/]+)$/.exec(path);
       if (req.method === 'POST' && permission) {
-        const { agentId, behavior } = await readBody(req);
+        const { agentId, behavior, serverId } = await readBody(req);
         if (!['allow', 'deny'].includes(behavior)) throw new RequestError(400, 'Invalid permission behavior.');
-        await daemon.respond(required(agentId), required(decodeURIComponent(permission[1])), behavior);
+        await daemon.select(serverId).respond(required(agentId), required(decodeURIComponent(permission[1])), behavior);
         return reply(200, { resolved: true });
       }
       return reply(404, { error: 'Not found.' });

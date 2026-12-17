@@ -5,7 +5,7 @@ struct AgentListView: View {
     let store: PaseoWatchStore
     let showPermission: () -> Void
     let showNewAgent: () -> Void
-    @Binding var chatDestination: String?
+    @Binding var chatDestination: HostResourceID?
 
     var body: some View {
         List {
@@ -47,29 +47,11 @@ struct AgentListView: View {
                 EmptyView()
             }
 
-            ForEach(store.agents) { agent in
-                NavigationLink {
-                    AgentChatView(store: store, agentID: agent.id, title: agent.title)
-                } label: {
-                    HStack(spacing: 8) {
-                        Circle().fill(statusColor(agent)).frame(width: 7, height: 7)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(agent.title).lineLimit(2)
-                            Text([agent.workspace, agent.status.capitalized].compactMap { $0 }.joined(separator: " · "))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+            ForEach(store.agentGroups) { group in
+                Section(header: Text(group.title)) {
+                    ForEach(group.agents, id: \.hostID) { agent in
+                        agentRow(agent)
                     }
-                }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    Button(role: .destructive) {
-                        Task { await store.archiveAgent(agentId: agent.id) }
-                    } label: {
-                        Label("Archive", systemImage: "trash")
-                    }
-                    .disabled(!store.isConnected)
                 }
             }
         }
@@ -86,13 +68,40 @@ struct AgentListView: View {
             }
         }
         .navigationDestination(item: $chatDestination) { id in
-            AgentChatView(store: store, agentID: id, title: store.agents.first { $0.id == id }?.title ?? "Agent")
+            AgentChatView(store: store, agentID: id.resourceId, serverId: id.serverId,
+                          title: store.agents.first { $0.hostID == id }?.title ?? "Agent")
+        }
+    }
+
+    private func agentRow(_ agent: AgentSummary) -> some View {
+        NavigationLink {
+            AgentChatView(store: store, agentID: agent.id, serverId: agent.serverId, title: agent.title)
+        } label: {
+            HStack(spacing: 8) {
+                Circle().fill(statusColor(agent)).frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(agent.title).lineLimit(2)
+                    Text([agent.hostLabel ?? agent.workspace, agent.status.capitalized].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button(role: .destructive) {
+                Task { await store.archiveAgent(agentId: agent.id, serverId: agent.serverId) }
+            } label: {
+                Label("Archive", systemImage: "trash")
+            }
+            .disabled(!store.isConnected)
         }
     }
 
     private var connectionLabel: String {
         switch store.state {
-        case .connected: "Online"
+        case .connected: store.onlineHostCount > 1 ? "\(store.onlineHostCount) Hosts" : "Online"
         case .connecting: "Connecting"
         case .failed: "Offline"
         case .unconfigured: "Not configured"
@@ -109,10 +118,10 @@ struct AgentListView: View {
     }
 
     private func statusColor(_ agent: AgentSummary) -> Color {
-        if store.permissions.contains(where: { $0.id.agentID == agent.id }) { return .orange }
+        if store.permissions.contains(where: { $0.id.hostID == agent.hostID }) { return .orange }
         if agent.isRunning { return .blue }
         if agent.status == "error" { return .red }
-        if store.isUnreadCompleted(agent.id) { return .green }
+        if store.isUnreadCompleted(agent.id, serverId: agent.serverId) { return .green }
         return .secondary.opacity(0.35)
     }
 }

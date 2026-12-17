@@ -9,6 +9,9 @@ struct PermissionSheetView: View {
     var body: some View {
         List {
             VStack(alignment: .leading, spacing: 5) {
+                if let host = request.hostLabel {
+                    Text(host).font(.caption2).foregroundStyle(.secondary)
+                }
                 Text(request.title).font(.headline)
                 if request.tool != request.title {
                     Text(request.tool).font(.caption).foregroundStyle(.secondary)
@@ -28,7 +31,7 @@ struct PermissionSheetView: View {
         submitting = true
         Task {
             defer { submitting = false }
-            await store.respondPermission(agentId: request.id.agentID, requestId: request.id.requestID, behavior: behavior)
+            await store.respondPermission(agentId: request.id.agentID, requestId: request.id.requestID, serverId: request.serverId, behavior: behavior)
         }
     }
 }

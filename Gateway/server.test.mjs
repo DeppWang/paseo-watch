@@ -35,6 +35,9 @@ function respond(packet, requests, send, top) {
   requests.push(message);
   const { requestId, agentId } = message;
   switch (message.type) {
+    case 'hosts.list.request':
+      send('rpc_error', { requestId, error: 'unsupported' });
+      break;
     case 'fetch_agents_request':
       send('fetch_agents_response', { requestId, entries: [
         { agent: agent('a', '2026-01-01T00:00:00Z', [{ id: 'p1', name: 'Shell' }]) },
@@ -318,4 +321,95 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
   await t.test('oversize body gets 413', async () => {
     await call('agents/a/messages', { body: { text: 'x'.repeat(256 * 1024), messageId: 'm' }, status: 413 });
   });
+});
+
+test('aggregates connected hosts and routes operations by server ID', async t => {
+  const requests = [];
+  let emit, routeId, openCount = 0;
+  const directory = status => ({
+    self: { serverId: 'mini', label: 'Mac mini' },
+    hosts: [{ serverId: 'air', label: 'MacBook Air', enabled: true, status }],
+  });
+  const gateway = createGateway({
+    token: TOKEN,
+    webSocketFactory() {
+      const socket = new EventTarget();
+      socket.readyState = WebSocket.OPEN;
+      function top(frame) {
+        queueMicrotask(() => socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) })));
+      }
+      emit = (type, payload) => top({ type: 'session', message: { type, payload } });
+      socket.send = data => {
+        const frame = JSON.parse(data);
+        const message = frame.message;
+        const { requestId } = message ?? {};
+        switch (message?.type) {
+          case 'hosts.list.request':
+            assert.equal(message.observe, true);
+            emit('hosts.list.response', { requestId, directory: directory('online'), subscriptionId: 'directory' });
+            break;
+          case 'hosts.route.open.request':
+            assert.equal(message.serverId, 'air');
+            routeId = 'route-' + ++openCount;
+            emit('hosts.route.open.response', { requestId, routeId });
+            break;
+          case 'hosts.route.frame.request': {
+            assert.equal(message.routeId, routeId);
+            assert.equal(message.binary, false);
+            const inner = JSON.parse(message.data);
+            const deliver = (type, payload) => emit('hosts.route.frame', {
+              subscriptionId: routeId, binary: false,
+              data: JSON.stringify({ type: 'session', message: { type, payload } }),
+            });
+            if (inner.type === 'hello') {
+              assert.equal(inner.auth, undefined);
+              assert.equal(inner.capabilities.all_providers, true);
+              deliver('status', { status: 'server_info', serverId: 'air' });
+            } else respond(inner, requests, deliver, () => {});
+            break;
+          }
+          case 'hosts.route.close.request': break;
+          default: respond(frame, [], emit, top);
+        }
+      };
+      socket.close = () => { socket.readyState = WebSocket.CLOSED; };
+      queueMicrotask(() => socket.dispatchEvent(new Event('open')));
+      return socket;
+    },
+  });
+  t.after(() => gateway.emit('close'));
+  const call = async (path, method = 'GET', body, status = 200) => {
+    const response = await inProcessRequest(gateway, path, body, TOKEN, method, 'identity');
+    assert.equal(response.status, status);
+    return response.json();
+  };
+  await new Promise(resolve => setImmediate(resolve));
+  let snapshot = await call('snapshot');
+  assert.deepEqual(snapshot.hosts.map(host => [host.label, host.online]), [['Mac mini', true], ['MacBook Air', true]]);
+  assert.equal(snapshot.agents.filter(row => row.agent.id === 'a').length, 2);
+  assert.deepEqual(snapshot.permissions.map(row => row.serverId), ['mini', 'air']);
+  assert.deepEqual((await call('workspaces')).workspaces.map(row => row.serverId), ['mini', 'air']);
+  assert.deepEqual((await call('workspaces?serverId=air')).workspaces.map(row => row.serverId), ['air']);
+  const timeline = await call('agents/a/timeline?serverId=air');
+  assert.ok(timeline.entries.length);
+  assert.equal(timeline.permissions.length, 2);
+  assert.ok(requests.some(message => message.type === 'fetch_agent_timeline_request'));
+  await call('agents/a/messages', 'POST', { text: 'Hello', messageId: 'm', serverId: 'air' });
+  assert.equal(requests.at(-1).type, 'send_agent_message_request');
+  await call('permissions/p1', 'POST', { serverId: 'air', agentId: 'a', behavior: 'allow' });
+  assert.deepEqual((await call('snapshot')).permissions.map(row => row.serverId), ['mini']);
+  await call('agents/a?serverId=air', 'DELETE');
+  assert.deepEqual((await call('snapshot')).agents.filter(row => row.agent.id === 'a').map(row => row.serverId), ['mini']);
+  emit('hosts.route.closed', { subscriptionId: routeId, code: 'offline' });
+  await new Promise(resolve => setImmediate(resolve));
+  snapshot = await call('snapshot');
+  assert.equal(snapshot.hosts.find(host => host.serverId === 'air').online, false);
+  assert.ok(snapshot.agents.every(row => row.serverId === 'mini'));
+  await call('agents/a/timeline?serverId=air', 'GET', undefined, 503);
+  emit('hosts.changed', { subscriptionId: 'directory', directory: directory('offline') });
+  emit('hosts.changed', { subscriptionId: 'directory', directory: directory('online') });
+  await new Promise(resolve => setImmediate(resolve));
+  snapshot = await call('snapshot');
+  assert.equal(openCount, 2);
+  assert.ok(snapshot.agents.some(row => row.serverId === 'air'));
 });

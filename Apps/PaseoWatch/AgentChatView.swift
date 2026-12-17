@@ -4,6 +4,7 @@ import SwiftUI
 struct AgentChatView: View {
     let store: PaseoWatchStore
     let agentID: String
+    let serverId: String?
     let title: String
 
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
@@ -11,7 +12,7 @@ struct AgentChatView: View {
     @State private var isSending = false
 
     private var isRunning: Bool {
-        store.agents.first(where: { $0.id == agentID })?.isRunning == true
+        store.agents.first(where: { $0.hostID == .init(serverId: serverId, resourceId: agentID) })?.isRunning == true
     }
 
     private var chatMessages: [TimelinePreview] {
@@ -34,7 +35,7 @@ struct AgentChatView: View {
             List {
                 if store.hasOlderMessages {
                     Button {
-                        Task { await store.loadOlderMessages(agentId: agentID) }
+                        Task { await store.loadOlderMessages(agentId: agentID, serverId: serverId) }
                     } label: {
                         if store.isLoadingOlderMessages {
                             Text("加载中…").font(.caption2)
@@ -92,7 +93,7 @@ struct AgentChatView: View {
 
                 if isRunning {
                     Button(role: .destructive) {
-                        Task { await store.stopAgent(agentId: agentID) }
+                        Task { await store.stopAgent(agentId: agentID, serverId: serverId) }
                     } label: {
                         Label("停止", systemImage: "stop.fill")
                     }
@@ -123,8 +124,8 @@ struct AgentChatView: View {
                 }
             }
         }
-        .task { store.openTimeline(agentId: agentID) }
-        .onDisappear { store.closeTimeline(agentId: agentID) }
+        .task { store.openTimeline(agentId: agentID, serverId: serverId) }
+        .onDisappear { store.closeTimeline(agentId: agentID, serverId: serverId) }
     }
 
     private func label(for role: TimelinePreview.Role) -> String {
@@ -141,7 +142,7 @@ struct AgentChatView: View {
         isSending = true
         Task {
             defer { isSending = false }
-            if await store.sendMessage(agentId: agentID, text: text), clearDraft, draft == text { draft = "" }
+            if await store.sendMessage(agentId: agentID, serverId: serverId, text: text), clearDraft, draft == text { draft = "" }
         }
     }
 }

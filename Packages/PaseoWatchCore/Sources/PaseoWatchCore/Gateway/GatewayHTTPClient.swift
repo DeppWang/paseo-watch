@@ -37,13 +37,14 @@ public struct GatewayTimelinePage: Sendable {
 }
 
 public enum GatewayRequest: Sendable {
-    case snapshot, workspaces
-    case create(workspaceId: String, cwd: String, provider: String, prompt: String)
-    case timeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil)
-    case message(agentId: String, text: String, messageId: String)
-    case cancel(agentId: String)
-    case archive(agentId: String)
-    case permission(requestId: String, agentId: String, behavior: PaseoWireMessages.PermissionBehavior)
+    case snapshot
+    case workspaces(serverId: String? = nil)
+    case create(workspaceId: String, cwd: String, provider: String, prompt: String, serverId: String? = nil)
+    case timeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil, serverId: String? = nil)
+    case message(agentId: String, text: String, messageId: String, serverId: String? = nil)
+    case cancel(agentId: String, serverId: String? = nil)
+    case archive(agentId: String, serverId: String? = nil)
+    case permission(requestId: String, agentId: String, behavior: PaseoWireMessages.PermissionBehavior, serverId: String? = nil)
 }
 
 public enum GatewayConditionalResponse<Body: Sendable>: Sendable {
@@ -67,16 +68,16 @@ public extension GatewayClient {
         try await conditionalRequest(.snapshot, ifNoneMatch: ifNoneMatch)
     }
 
-    func fetchTimeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil) async throws -> GatewayTimelinePage {
+    func fetchTimeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil, serverId: String? = nil) async throws -> GatewayTimelinePage {
         guard case .modified(let page, _) = try await fetchTimeline(
-            agentId: agentId, limit: limit, beforeCursor: beforeCursor, ifNoneMatch: nil
+            agentId: agentId, limit: limit, beforeCursor: beforeCursor, serverId: serverId, ifNoneMatch: nil
         ) else { throw GatewayHTTPClient.ClientError.invalidResponse }
         return page
     }
 
-    func fetchTimeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil, ifNoneMatch: String?) async throws
+    func fetchTimeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil, serverId: String? = nil, ifNoneMatch: String?) async throws
         -> GatewayConditionalResponse<GatewayTimelinePage> {
-        switch try await conditionalRequest(.timeline(agentId: agentId, limit: limit, beforeCursor: beforeCursor),
+        switch try await conditionalRequest(.timeline(agentId: agentId, limit: limit, beforeCursor: beforeCursor, serverId: serverId),
                                             ifNoneMatch: ifNoneMatch) {
         case .notModified:
             return .notModified
@@ -151,8 +152,8 @@ public struct GatewayHTTPClient: GatewayClient {
     }
 
     @discardableResult
-    public func archiveAgent(agentId: String) async throws -> Bool {
-        guard try await request(.archive(agentId: agentId))["archived"] == .bool(true) else {
+    public func archiveAgent(agentId: String, serverId: String? = nil) async throws -> Bool {
+        guard try await request(.archive(agentId: agentId, serverId: serverId))["archived"] == .bool(true) else {
             throw ClientError.invalidResponse
         }
         return true
@@ -162,33 +163,40 @@ public struct GatewayHTTPClient: GatewayClient {
         typealias Value = PaseoWireMessages.Value
         let path: [String]
         var body: PaseoWireMessages.Object?
-        var query: [URLQueryItem]?
+        var query: [URLQueryItem] = []
+        let serverId: String?
         var method = "GET"
         switch request {
-        case .snapshot: path = ["snapshot"]
-        case .workspaces: path = ["workspaces"]
-        case .create(let workspace, let cwd, let provider, let prompt):
+        case .snapshot: path = ["snapshot"]; serverId = nil
+        case .workspaces(let host): path = ["workspaces"]; serverId = host
+        case .create(let workspace, let cwd, let provider, let prompt, let host):
+            serverId = host
             path = ["agents"]
             body = ["workspaceId": .string(workspace), "cwd": .string(cwd),
                     "provider": .string(provider), "initialPrompt": .string(prompt)]
-        case .timeline(let id, let limit, let cursor):
+        case .timeline(let id, let limit, let cursor, let host):
+            serverId = host
             guard (1...60).contains(limit) else { throw ClientError.invalidResource }
             path = ["agents", id, "timeline"]
             query = [URLQueryItem(name: "limit", value: String(limit))]
             if let cursor {
-                query?.append(URLQueryItem(name: "beforeEpoch", value: cursor.epoch))
-                query?.append(URLQueryItem(name: "beforeSeq", value: String(cursor.seq)))
+                query.append(URLQueryItem(name: "beforeEpoch", value: cursor.epoch))
+                query.append(URLQueryItem(name: "beforeSeq", value: String(cursor.seq)))
             }
-        case .message(let id, let text, let message):
+        case .message(let id, let text, let message, let host):
+            serverId = host
             path = ["agents", id, "messages"]
             body = ["text": .string(text), "messageId": .string(message)]
-        case .cancel(let id):
+        case .cancel(let id, let host):
+            serverId = host
             path = ["agents", id, "cancel"]
             body = [:]
-        case .archive(let id):
+        case .archive(let id, let host):
+            serverId = host
             path = ["agents", id]
             method = "DELETE"
-        case .permission(let id, let agent, let behavior):
+        case .permission(let id, let agent, let behavior, let host):
+            serverId = host
             path = ["permissions", id]
             body = ["agentId": .string(agent), "behavior": .string(behavior.rawValue)]
         }
@@ -203,7 +211,11 @@ public struct GatewayHTTPClient: GatewayClient {
         }
         if parts.percentEncodedPath.hasSuffix("/") { parts.percentEncodedPath.removeLast() }
         parts.percentEncodedPath += "/v1/" + encoded.joined(separator: "/")
-        parts.queryItems = query
+        if let serverId {
+            if body != nil { body?["serverId"] = .string(serverId) }
+            else { query.append(URLQueryItem(name: "serverId", value: serverId)) }
+        }
+        parts.queryItems = query.isEmpty ? nil : query
         if let encodedQuery = parts.percentEncodedQuery {
             parts.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
         }

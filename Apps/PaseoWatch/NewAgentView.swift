@@ -3,9 +3,9 @@ import SwiftUI
 
 struct NewAgentView: View {
     let store: PaseoWatchStore
-    let didCreate: (String) -> Void
+    let didCreate: (HostResourceID) -> Void
 
-    @State private var workspaceID: String?
+    @State private var workspaceID: HostResourceID?
     private let defaultProvider: String
     @State private var provider: String
     @State private var prompt = ""
@@ -14,12 +14,12 @@ struct NewAgentView: View {
 
     private struct Submission: Equatable {
         let id = UUID()
-        let workspaceID: String
+        let workspaceID: HostResourceID
         let provider: String
         let prompt: String
     }
 
-    init(store: PaseoWatchStore, didCreate: @escaping (String) -> Void) {
+    init(store: PaseoWatchStore, didCreate: @escaping (HostResourceID) -> Void) {
         self.store = store
         self.didCreate = didCreate
         let preferred = store.preferredProvider
@@ -55,10 +55,10 @@ struct NewAgentView: View {
                 }
                 if !store.workspaces.isEmpty {
                     Picker("Workspace", selection: $workspaceID) {
-                        ForEach(store.workspaces) { workspace in
-                            Text(workspace.project == workspace.name
-                                 ? workspace.name : "\(workspace.project) / \(workspace.name)")
-                                .tag(Optional(workspace.id))
+                        ForEach(store.workspaces, id: \.hostID) { workspace in
+                            Text([workspace.project, workspace.project == workspace.name ? nil : workspace.name,
+                                  workspace.hostLabel].compactMap { $0 }.joined(separator: " · "))
+                                .tag(Optional(workspace.hostID))
                         }
                     }
                     .disabled(store.isCreatingAgent)
@@ -90,16 +90,16 @@ struct NewAgentView: View {
         .navigationTitle("New Agent")
         .task(id: loadAttempt) { await store.loadWorkspaces() }
         .onChange(of: store.workspaces, initial: true) { _, workspaces in
-            if !workspaces.contains(where: { $0.id == workspaceID }) {
-                workspaceID = workspaces.first?.id
+            if !workspaces.contains(where: { $0.hostID == workspaceID }) {
+                workspaceID = workspaces.first?.hostID
             }
         }
         .task(id: submission) {
             guard let submission else { return }
             if let id = await store.createAgent(
-                workspaceId: submission.workspaceID, provider: submission.provider, prompt: submission.prompt
+                workspaceId: submission.workspaceID.resourceId, serverId: submission.workspaceID.serverId, provider: submission.provider, prompt: submission.prompt
             ), !Task.isCancelled {
-                didCreate(id)
+                didCreate(.init(serverId: submission.workspaceID.serverId, resourceId: id))
             }
         }
     }
