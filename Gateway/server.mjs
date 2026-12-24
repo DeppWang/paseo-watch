@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import { UnixWebSocket, readOwnerEndpoint } from './unix-websocket.mjs';
 
 const MAX_BODY = 256 * 1024;
 const digest = value => createHash('sha256').update(value).digest();
@@ -595,18 +596,23 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const token = process.env.PASEO_GATEWAY_TOKEN;
     if (!token || token.length < 16) throw new Error('Set PASEO_GATEWAY_TOKEN. Generate it with openssl rand -hex 32.');
     let auth;
+    let webSocketFactory;
     if (process.env.PASEO_DAEMON_PASSWORD) {
       auth = { kind: 'password', password: process.env.PASEO_DAEMON_PASSWORD };
+    } else if (!process.env.PASEO_DAEMON_URL && readOwnerEndpoint()) {
+      webSocketFactory = () => new UnixWebSocket(() => readOwnerEndpoint());
     } else {
       try {
         const credential = readFileSync(join(homedir(), '.paseo', 'local-credential'), 'utf8').trim();
         if (credential) auth = { kind: 'localCredential', token: credential };
       } catch { /* Report missing credentials below. */ }
-      if (!auth) throw new Error('Set PASEO_DAEMON_PASSWORD or provide ~/.paseo/local-credential.');
+      if (!auth) {
+        throw new Error('Could not find Paseo ownerEndpoint in ~/.paseo/paseo.pid; set PASEO_DAEMON_PASSWORD or provide ~/.paseo/local-credential.');
+      }
     }
     const port = Number(process.env.PASEO_GATEWAY_PORT ?? 6789);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PASEO_GATEWAY_PORT.');
-    const server = createGateway({ token, auth, daemonURL: process.env.PASEO_DAEMON_URL });
+    const server = createGateway({ token, auth, daemonURL: process.env.PASEO_DAEMON_URL, ...(webSocketFactory ? { webSocketFactory } : {}) });
     server.on('error', () => {
       console.error('Could not listen on the gateway address.');
       process.exit(1);
