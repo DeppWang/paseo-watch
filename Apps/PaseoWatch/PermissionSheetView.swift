@@ -9,7 +9,7 @@ struct PermissionSheetView: View {
     var body: some View {
         List {
             VStack(alignment: .leading, spacing: 5) {
-                if let host = request.hostLabel {
+                if let host = compactHostLabel(request.hostLabel) {
                     Text(host).font(.caption2).foregroundStyle(.secondary)
                 }
                 Text(request.title).font(.headline)

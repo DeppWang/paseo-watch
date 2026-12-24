@@ -3,6 +3,7 @@ import SwiftUI
 
 struct NewAgentView: View {
     let store: PaseoWatchStore
+    let workspace: AgentWorkspaceGroup?
     let didCreate: (HostResourceID) -> Void
 
     @State private var workspaceID: HostResourceID?
@@ -19,8 +20,12 @@ struct NewAgentView: View {
         let prompt: String
     }
 
-    init(store: PaseoWatchStore, didCreate: @escaping (HostResourceID) -> Void) {
+    init(store: PaseoWatchStore, workspace: AgentWorkspaceGroup? = nil, didCreate: @escaping (HostResourceID) -> Void) {
         self.store = store
+        self.workspace = workspace
+        if let workspace, let id = workspace.workspaceId {
+            _workspaceID = State(initialValue: .init(serverId: workspace.serverId, resourceId: id))
+        }
         self.didCreate = didCreate
         let preferred = store.preferredProvider
         defaultProvider = preferred
@@ -32,9 +37,18 @@ struct NewAgentView: View {
         return [defaultProvider] + common.filter { $0 != defaultProvider }
     }
 
+    private var availableWorkspaces: [WorkspaceSummary] {
+        guard let workspace else { return store.workspaces }
+        return store.workspaces.filter { item in
+            guard item.serverId == workspace.serverId else { return false }
+            if let id = workspace.workspaceId { return item.id == id }
+            return item.cwd == workspace.cwd
+        }
+    }
+
     private var canSend: Bool {
         store.isConnected && !store.isLoadingWorkspaces && !store.isCreatingAgent &&
-            workspaceID != nil && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            availableWorkspaces.contains { $0.hostID == workspaceID } && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -45,19 +59,21 @@ struct NewAgentView: View {
                 } else {
                     if let error = store.workspaceError {
                         Text(error).font(.footnote).foregroundStyle(.red)
-                    } else if store.workspaces.isEmpty {
+                    } else if availableWorkspaces.isEmpty {
                         Text("No workspaces found.").font(.footnote)
                     }
-                    if store.workspaceError != nil || store.workspaces.isEmpty {
+                    if store.workspaceError != nil || availableWorkspaces.isEmpty {
                         Button("Retry", systemImage: "arrow.clockwise") { loadAttempt += 1 }
                             .disabled(!store.isConnected || store.isCreatingAgent)
                     }
                 }
-                if !store.workspaces.isEmpty {
+                if !availableWorkspaces.isEmpty {
                     Picker("Workspace", selection: $workspaceID) {
-                        ForEach(store.workspaces, id: \.hostID) { workspace in
+                        ForEach(availableWorkspaces, id: \.hostID) { workspace in
                             Text([workspace.project, workspace.project == workspace.name ? nil : workspace.name,
-                                  workspace.hostLabel].compactMap { $0 }.joined(separator: " · "))
+                                  compactHostLabel(workspace.hostLabel, branch: workspace.branch)].compactMap { $0 }.joined(separator: " · "))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                                 .tag(Optional(workspace.hostID))
                         }
                     }
@@ -88,8 +104,8 @@ struct NewAgentView: View {
             }
         }
         .navigationTitle("New Agent")
-        .task(id: loadAttempt) { await store.loadWorkspaces() }
-        .onChange(of: store.workspaces, initial: true) { _, workspaces in
+        .task(id: loadAttempt) { await store.loadWorkspaces(for: workspace) }
+        .onChange(of: availableWorkspaces, initial: true) { _, workspaces in
             if !workspaces.contains(where: { $0.hostID == workspaceID }) {
                 workspaceID = workspaces.first?.hostID
             }

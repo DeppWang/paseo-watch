@@ -98,6 +98,80 @@ public final class PaseoWatchStore {
         }
     }
 
+    public func attention(for agent: AgentSummary) -> AgentAttention {
+        attention(for: agent, waiting: Set(permissions.map(\.id.hostID)))
+    }
+
+    public func highestAttention(in group: AgentWorkspaceGroup) -> AgentAttention {
+        let waiting = Set(permissions.map(\.id.hostID))
+        return group.agents.map { attention(for: $0, waiting: waiting) }.max() ?? .idle
+    }
+
+    public var attentionAgents: [AgentSummary] {
+        let waiting = Set(permissions.map(\.id.hostID))
+        return rankedAgents(waiting: waiting).filter { attention(for: $0, waiting: waiting) != .idle }
+    }
+
+    public var workspaceGroups: [AgentWorkspaceGroup] {
+        let waiting = Set(permissions.map(\.id.hostID))
+        let grouped = Dictionary(grouping: rankedAgents(waiting: waiting)) { agent in
+            let host = agent.serverId.map { "\($0.utf8.count):\($0)" } ?? "-"
+            let key = agent.workspaceId.map { "id:\($0)" }
+                ?? "fallback:\(agent.cwd ?? agent.workspace ?? agent.projectName ?? "other")"
+            return "\(host):\(key)"
+        }
+        let ranked = grouped.map { id, agents in
+            (group: AgentWorkspaceGroup(id: id, agents: agents),
+             priority: attention(for: agents[0], waiting: waiting),
+             date: agents.compactMap(\.activityAt).max() ?? .distantPast)
+        }
+        return ranked.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+            if lhs.date != rhs.date { return lhs.date > rhs.date }
+            if lhs.group.title != rhs.group.title { return lhs.group.title < rhs.group.title }
+            return lhs.group.id < rhs.group.id
+        }.map(\.group)
+    }
+
+    public var workspaceProjectGroups: [WorkspaceProjectGroup] {
+        let waiting = Set(permissions.map(\.id.hostID))
+        let projects = Dictionary(grouping: workspaceGroups) { $0.projectName ?? "其他" }
+        let ranked = projects.map { title, workspaces in
+            let agents = workspaces.flatMap(\.agents)
+            return (group: WorkspaceProjectGroup(title: title, workspaces: workspaces),
+                    priority: agents.map { attention(for: $0, waiting: waiting) }.max() ?? .idle,
+                    date: agents.compactMap(\.activityAt).max() ?? .distantPast)
+        }
+        return ranked.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+            if lhs.date != rhs.date { return lhs.date > rhs.date }
+            return lhs.group.title < rhs.group.title
+        }.map(\.group)
+    }
+
+    public func workspaceGroup(id: String) -> AgentWorkspaceGroup? {
+        workspaceGroups.first { $0.id == id }
+    }
+
+    private func attention(for agent: AgentSummary, waiting: Set<HostResourceID>) -> AgentAttention {
+        if waiting.contains(agent.hostID) { return .permission }
+        if agent.isRunning { return .running }
+        if unreadCompletedAgentIDs.contains(agent.hostID) { return .unreadCompleted }
+        return agent.status == "error" ? .error : .idle
+    }
+
+    private func rankedAgents(waiting: Set<HostResourceID>) -> [AgentSummary] {
+        entries.sorted { lhs, rhs in
+            let a = attention(for: lhs, waiting: waiting)
+            let b = attention(for: rhs, waiting: waiting)
+            if a != b { return a > b }
+            let aDate = lhs.activityAt ?? .distantPast
+            let bDate = rhs.activityAt ?? .distantPast
+            if aDate != bDate { return aDate > bDate }
+            return lhs.hostID.storageKey < rhs.hostID.storageKey
+        }
+    }
+
     public var preferredProvider: String {
         entries.filter { $0.provider?.isEmpty == false }
             .max { ($0.activityAt ?? .distantPast) < ($1.activityAt ?? .distantPast) }?.provider ?? "codex"
@@ -184,17 +258,30 @@ public final class PaseoWatchStore {
         await snapshotTask?.value
     }
 
-    public func loadWorkspaces() async {
+    public func loadWorkspaces(for group: AgentWorkspaceGroup? = nil) async {
         guard !isLoadingWorkspaces else { return }
         workspaceError = nil
         isLoadingWorkspaces = true
         let token = generation
         defer { if token == generation { isLoadingWorkspaces = false } }
         do {
-            let result = try await request(.workspaces())
+            let result = try await request(.workspaces(serverId: group?.serverId))
             guard let values = result["workspaces"]?.array else { throw GatewayHTTPClient.ClientError.invalidResponse }
             var seen = Set<HostResourceID>()
             workspaces = values.compactMap(\.object).compactMap(WorkspaceSummary.init).filter { seen.insert($0.hostID).inserted }
+            // The workspace list is paged. An Agent can belong to a workspace beyond the first page.
+            if let group, let id = group.workspaceId, let cwd = group.cwd,
+               !seen.contains(.init(serverId: group.serverId, resourceId: id)) {
+                var entry: PaseoWireMessages.Object = [
+                    "id": .string(id), "name": .string(group.agents[0].workspace ?? group.title),
+                    "projectDisplayName": .string(group.agents[0].projectName ?? group.title),
+                    "workspaceDirectory": .string(cwd),
+                ]
+                if let serverId = group.serverId { entry["serverId"] = .string(serverId) }
+                if let host = group.hostLabel { entry["hostLabel"] = .string(host) }
+                if let branch = group.branch { entry["branch"] = .string(branch) }
+                if let workspace = WorkspaceSummary(entry) { workspaces.append(workspace) }
+            }
         } catch {
             if token == generation, !Task.isCancelled { workspaceError = errorMessage(error) }
         }
@@ -218,9 +305,11 @@ public final class PaseoWatchStore {
             if !entries.contains(where: { $0.hostID == .init(serverId: serverId, resourceId: id) }) {
                 var agent = result["agent"]?.object ?? [:]
                 agent["id"] = .string(id)
+                agent["workspaceId"] = .string(workspaceId)
+                if agent["cwd"] == nil { agent["cwd"] = .string(workspace.cwd) }
                 if agent["provider"] == nil { agent["provider"] = .string(provider) }
                 if let summary = summary(agent, workspace: workspace.name, fallbackDate: Date(), serverId: serverId,
-                                         hostLabel: workspace.hostLabel, projectName: workspace.project) {
+                                         hostLabel: workspace.hostLabel, projectName: workspace.project, branch: workspace.branch) {
                     entries.append(summary)
                 }
             }
@@ -460,8 +549,9 @@ public final class PaseoWatchStore {
             let host = entry["serverId"]?.string
             guard !archivedDuringSnapshot.contains(.init(serverId: host, resourceId: id)) else { return nil }
             let project = entry["project"]?.object
-            return summary(agent, workspace: project?["workspaceName"]?.string ?? project?["projectName"]?.string,
-                           serverId: host, hostLabel: entry["hostLabel"]?.string, projectName: project?["projectName"]?.string)
+            return summary(agent, workspace: project?["workspaceName"]?.string,
+                           serverId: host, hostLabel: entry["hostLabel"]?.string, projectName: project?["projectName"]?.string,
+                           branch: project?["branch"]?.string)
         }
         for agent in updated where !agent.isRunning {
             let id = agent.hostID
@@ -558,12 +648,14 @@ public final class PaseoWatchStore {
         let agent = entries[index]
         entries[index] = AgentSummary(id: agent.id, title: agent.title, status: status, workspace: agent.workspace,
                                       provider: agent.provider, activityAt: agent.activityAt, updatedAt: agent.updatedAt,
-                                      serverId: agent.serverId, hostLabel: agent.hostLabel, projectName: agent.projectName)
+                                      serverId: agent.serverId, hostLabel: agent.hostLabel, projectName: agent.projectName,
+                                      workspaceId: agent.workspaceId, cwd: agent.cwd, branch: agent.branch)
         if agent.isRunning, !entries[index].isRunning { markAgentSeen(agentId) }
     }
 
     private func summary(_ agent: PaseoWireMessages.Object, workspace: String?, fallbackDate: Date? = nil,
-                         serverId: String? = nil, hostLabel: String? = nil, projectName: String? = nil) -> AgentSummary? {
+                         serverId: String? = nil, hostLabel: String? = nil, projectName: String? = nil,
+                         branch: String? = nil) -> AgentSummary? {
         guard let id = agent["id"]?.string, !id.isEmpty else { return nil }
         let provider = agent["provider"]?.string
         func date(_ key: String) -> Date? {
@@ -576,9 +668,10 @@ public final class PaseoWatchStore {
         return AgentSummary(
             id: id, title: agent["title"]?.string ?? provider ?? "Agent",
             status: agent["status"]?.string ?? "unknown",
-            workspace: workspace ?? agent["cwd"]?.string?.split(separator: "/").last.map(String.init),
+            workspace: workspace,
             provider: provider, activityAt: activity ?? fallbackDate, updatedAt: updated,
-            serverId: serverId, hostLabel: hostLabel, projectName: projectName
+            serverId: serverId, hostLabel: hostLabel, projectName: projectName,
+            workspaceId: agent["workspaceId"]?.string, cwd: agent["cwd"]?.string, branch: branch
         )
     }
 

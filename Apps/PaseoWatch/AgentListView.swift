@@ -4,7 +4,7 @@ import SwiftUI
 struct AgentListView: View {
     let store: PaseoWatchStore
     let showPermission: () -> Void
-    let showNewAgent: () -> Void
+    let showNewAgent: (AgentWorkspaceGroup?) -> Void
     @Binding var chatDestination: HostResourceID?
 
     var body: some View {
@@ -47,10 +47,20 @@ struct AgentListView: View {
                 EmptyView()
             }
 
-            ForEach(store.agentGroups) { group in
-                Section(header: Text(group.title)) {
-                    ForEach(group.agents, id: \.hostID) { agent in
-                        agentRow(agent)
+            let attention = store.attentionAgents
+            if !attention.isEmpty {
+                Section("需关注") {
+                    ForEach(attention, id: \.hostID) { agent in
+                        WatchAgentRow(store: store, agent: agent,
+                                      subtitle: [agent.projectName, compactHostLabel(agent.hostLabel, branch: agent.branch)].compactMap { $0 }.joined(separator: " · "))
+                    }
+                }
+            }
+
+            ForEach(store.workspaceProjectGroups) { project in
+                Section(header: Text(project.title)) {
+                    ForEach(project.workspaces) { group in
+                        workspaceRow(group)
                     }
                 }
             }
@@ -60,7 +70,7 @@ struct AgentListView: View {
         .toolbar {
             if store.isConnected {
                 ToolbarItem(placement: .primaryAction) {
-                    Button(action: showNewAgent) {
+                    Button { showNewAgent(nil) } label: {
                         Label("New Agent", systemImage: "plus")
                     }
                     .labelStyle(.iconOnly)
@@ -73,29 +83,25 @@ struct AgentListView: View {
         }
     }
 
-    private func agentRow(_ agent: AgentSummary) -> some View {
+    private func workspaceRow(_ group: AgentWorkspaceGroup) -> some View {
         NavigationLink {
-            AgentChatView(store: store, agentID: agent.id, serverId: agent.serverId, title: agent.title)
+            WorkspaceAgentsView(store: store, groupID: group.id, title: group.title,
+                                showNewAgent: showNewAgent)
         } label: {
-            HStack(spacing: 8) {
-                Circle().fill(statusColor(agent)).frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
+            HStack(spacing: 7) {
+                AgentStatusDot(attention: store.highestAttention(in: group))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(agent.title).lineLimit(2)
-                    Text([agent.hostLabel ?? agent.workspace, agent.status.capitalized].compactMap { $0 }.joined(separator: " · "))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    Text(group.workspaceTitle).lineLimit(1)
+                    if let host = compactHostLabel(group.hostLabel, branch: group.branch) {
+                        Text(host).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    }
                 }
+                Spacer(minLength: 2)
+                Text(group.agents.count, format: .number)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("\(group.agents.count) Agents")
             }
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            Button(role: .destructive) {
-                Task { await store.archiveAgent(agentId: agent.id, serverId: agent.serverId) }
-            } label: {
-                Label("Archive", systemImage: "trash")
-            }
-            .disabled(!store.isConnected)
         }
     }
 
@@ -117,11 +123,4 @@ struct AgentListView: View {
         }
     }
 
-    private func statusColor(_ agent: AgentSummary) -> Color {
-        if store.permissions.contains(where: { $0.id.hostID == agent.hostID }) { return .orange }
-        if agent.isRunning { return .blue }
-        if agent.status == "error" { return .red }
-        if store.isUnreadCompleted(agent.id, serverId: agent.serverId) { return .green }
-        return .secondary.opacity(0.35)
-    }
 }

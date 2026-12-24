@@ -341,6 +341,50 @@ final class GatewayTests: XCTestCase {
     }
 
     @MainActor
+    func testAttentionAndWorkspaceGroupsRankByStatusAndHostIdentity() async throws {
+        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
+                                       token: "test-token-workspace-groups")
+        let mock = MultiHostGatewayMock(workspaceFixture: true)
+        let suite = "PaseoWatchTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
+                                    preferences: defaults)
+        defer { store.disconnect(); defaults.removePersistentDomain(forName: suite) }
+        store.becameActive()
+        try await wait { store.isConnected }
+        await mock.complete()
+        await store.refreshAgents()
+
+        XCTAssertEqual(store.attentionAgents.map { store.attention(for: $0) },
+                       [.permission, .running, .unreadCompleted, .error])
+        XCTAssertEqual(store.attentionAgents.map(\.id), ["same", "other", "same", "misc"])
+        let groups = store.workspaceGroups
+        XCTAssertEqual(groups.map(\.title), ["Shared · Work", "Recent", "Shared · Work", "misc", "legacy", "legacy"])
+        XCTAssertEqual(groups.prefix(4).map { store.highestAttention(in: $0) },
+                       [.permission, .running, .unreadCompleted, .error])
+        XCTAssertEqual(groups[0].workspaceId, groups[2].workspaceId)
+        XCTAssertNotEqual(groups[0].id, groups[2].id)
+        XCTAssertNotEqual(groups[4].id, groups[5].id)
+        XCTAssertEqual(groups[2].agents.map(\.id), ["same", "quiet"])
+        XCTAssertEqual(store.workspaceGroup(id: groups[0].id)?.serverId, "air")
+
+        XCTAssertEqual(compactHostLabel("MacBook Air"), "Air")
+        XCTAssertEqual(compactHostLabel("macbook air", branch: "main"), "Air · main")
+        XCTAssertEqual(compactHostLabel("Mac mini"), "Mac mini")
+        XCTAssertEqual(groups[0].branch, "main")
+        XCTAssertEqual(groups[0].agents.first?.branch, "main")
+        XCTAssertEqual(groups[2].branch, "feat/workspaces")
+        XCTAssertNil(groups[4].branch)
+
+        let projects = store.workspaceProjectGroups
+        XCTAssertEqual(projects.map(\.title), ["Shared", "Recent", "其他"])
+        XCTAssertEqual(projects.first?.workspaces.map(\.serverId), ["air", "mini"])
+        XCTAssertEqual(projects.first?.workspaces.map(\.workspaceTitle), ["Work", "Work"])
+        XCTAssertEqual(projects.first?.workspaces.map(\.id), [groups[0].id, groups[2].id])
+        XCTAssertEqual(projects.last?.workspaces.map(\.workspaceTitle), ["misc", "legacy", "legacy"])
+    }
+
+    @MainActor
     private func wait(_ condition: () -> Bool) async throws {
         for _ in 0..<100 {
             if condition() { return }
@@ -479,6 +523,8 @@ private actor MultiHostGatewayMock: GatewayClient {
     typealias Object = PaseoWireMessages.Object
     var routedOperations: [String] = []
     private var status = "running"
+    private let workspaceFixture: Bool
+    init(workspaceFixture: Bool = false) { self.workspaceFixture = workspaceFixture }
     func complete() { status = "idle" }
 
     func request(_ operation: GatewayRequest) async throws -> Object {
@@ -487,20 +533,45 @@ private actor MultiHostGatewayMock: GatewayClient {
         }
         switch operation {
         case .snapshot:
-            func row(_ id: String, _ host: String, _ project: String?, _ day: Int) -> PaseoWireMessages.Value {
+            func row(_ id: String, _ host: String, _ project: String?, _ day: Int,
+                     state: String? = nil, workspace: String? = nil, cwd: String? = nil) -> PaseoWireMessages.Value {
                 var row: Object = [
                     "serverId": .string(host), "hostLabel": .string(host),
-                    "agent": .object(["id": .string(id), "status": .string(status),
-                                      "updatedAt": .string("2026-01-0\(day)T00:00:00Z")]),
+                    "agent": .object([
+                        "id": .string(id), "status": .string(state ?? status),
+                        "updatedAt": .string("2026-01-0\(day)T00:00:00Z"),
+                        "workspaceId": workspace.map(PaseoWireMessages.Value.string) ?? .null,
+                        "cwd": cwd.map(PaseoWireMessages.Value.string) ?? .null,
+                    ]),
                 ]
-                if let project { row["project"] = .object(["projectName": .string(project)]) }
+                if let project {
+                    var details: Object = ["projectName": .string(project)]
+                    if workspace == "shared" {
+                        details["workspaceName"] = .string("Work")
+                        details["branch"] = .string(host == "air" ? "main" : "feat/workspaces")
+                    }
+                    row["project"] = .object(details)
+                }
                 return .object(row)
+            }
+            let rows = if workspaceFixture {
+                [
+                    row("same", "mini", " Shared ", 3, workspace: "shared"),
+                    row("same", "air", "Shared", 1, workspace: "shared"),
+                    row("other", "air", "Recent", 4, state: "running", workspace: "recent"),
+                    row("misc", "mini", nil, 2, state: "error", cwd: "/tmp/misc"),
+                    row("quiet", "mini", "Shared", 5, state: "idle", workspace: "shared"),
+                    row("old-a", "mini", nil, 2, state: "idle", cwd: "/one/legacy"),
+                    row("old-b", "mini", nil, 2, state: "idle", cwd: "/two/legacy"),
+                ]
+            } else {
+                [row("same", "mini", " Shared ", 3), row("same", "air", "Shared", 1),
+                 row("other", "air", "Recent", 4), row("misc", "mini", nil, 2)]
             }
             return [
                 "serverId": .string("mini"), "connected": .bool(true),
                 "hosts": .array([.object(["online": .bool(true)]), .object(["online": .bool(true)])]),
-                "agents": .array([row("same", "mini", " Shared ", 3), row("same", "air", "Shared", 1),
-                                  row("other", "air", "Recent", 4), row("misc", "mini", nil, 2)]),
+                "agents": .array(rows),
                 "permissions": .array([.object(["serverId": .string("air"), "agentId": .string("same"),
                                                 "request": .object(["id": .string("p")])])]),
             ]

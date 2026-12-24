@@ -9,7 +9,7 @@ import { createGateway } from './server.mjs';
 
 const TOKEN = 'local-test-token-0123456789';
 const agent = (id, updatedAt, pendingPermissions = []) => ({
-  id, title: id, status: 'running', provider: 'codex', updatedAt, pendingPermissions,
+  id, title: id, workspaceId: 'w', status: 'running', provider: 'codex', updatedAt, pendingPermissions,
 });
 
 async function listen(server) {
@@ -40,8 +40,10 @@ function respond(packet, requests, send, top) {
       break;
     case 'fetch_agents_request':
       send('fetch_agents_response', { requestId, entries: [
-        { agent: agent('a', '2026-01-01T00:00:00Z', [{ id: 'p1', name: 'Shell' }]) },
-        { agent: agent('b', '2026-01-02T00:00:00Z') },
+        { agent: agent('a', '2026-01-01T00:00:00Z', [{ id: 'p1', name: 'Shell' }]),
+          project: { projectName: 'Shared', checkout: { currentBranch: 'main' } } },
+        { agent: agent('b', '2026-01-02T00:00:00Z'),
+          project: { projectName: 'Other', checkout: { currentBranch: ' ' } } },
       ] });
       send('agent_update', { kind: 'upsert', agent: agent('c', '2026-01-03T00:00:00Z') });
       break;
@@ -386,7 +388,9 @@ test('aggregates connected hosts and routes operations by server ID', async t =>
   await new Promise(resolve => setImmediate(resolve));
   let snapshot = await call('snapshot');
   assert.deepEqual(snapshot.hosts.map(host => [host.label, host.online]), [['Mac mini', true], ['MacBook Air', true]]);
-  assert.equal(snapshot.agents.filter(row => row.agent.id === 'a').length, 2);
+  assert.deepEqual(snapshot.agents.filter(row => row.agent.id === 'a').map(row => row.agent.workspaceId), ['w', 'w']);
+  assert.equal(snapshot.agents.find(row => row.agent.id === 'a').project.branch, 'main');
+  assert.equal('branch' in snapshot.agents.find(row => row.agent.id === 'b').project, false);
   assert.deepEqual(snapshot.permissions.map(row => row.serverId), ['mini', 'air']);
   assert.deepEqual((await call('workspaces')).workspaces.map(row => row.serverId), ['mini', 'air']);
   assert.deepEqual((await call('workspaces?serverId=air')).workspaces.map(row => row.serverId), ['air']);

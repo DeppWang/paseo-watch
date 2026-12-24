@@ -7,6 +7,7 @@ struct PaseoWatchApp: App {
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @State private var store = PaseoWatchStore()
     @State private var sheet: PresentedSheet?
+    @State private var newAgentWorkspace: AgentWorkspaceGroup?
     @State private var deferredPermission = false
     @State private var createdAgentID: HostResourceID?
     @State private var chatDestination: HostResourceID?
@@ -22,7 +23,10 @@ struct PaseoWatchApp: App {
                 AgentListView(
                     store: store,
                     showPermission: { if !store.permissions.isEmpty { sheet = .permission } },
-                    showNewAgent: { sheet = .newAgent },
+                    showNewAgent: { workspace in
+                        newAgentWorkspace = workspace
+                        sheet = .newAgent
+                    },
                     chatDestination: $chatDestination
                 )
             }
@@ -49,7 +53,7 @@ struct PaseoWatchApp: App {
                     }
                 case .newAgent:
                     NavigationStack {
-                        NewAgentView(store: store) { agentID in
+                        NewAgentView(store: store, workspace: newAgentWorkspace) { agentID in
                             createdAgentID = agentID
                             sheet = nil
                         }

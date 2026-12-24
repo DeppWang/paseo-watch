@@ -68,11 +68,13 @@ function hostSession({ send, close, discover, requestTimeout }) {
       forgetPermissions(agent.id);
       return;
     }
-    const { id, title, provider, status, cwd, updatedAt, createdAt, lastUserMessageAt } = agent;
+    const { id, title, provider, status, cwd, workspaceId, updatedAt, createdAt, lastUserMessageAt } = agent;
     const previous = agents.get(id);
+    const currentBranch = project?.checkout?.currentBranch;
+    const branch = typeof currentBranch === 'string' ? currentBranch.trim() || undefined : undefined;
     agents.set(id, {
-      agent: { id, title, provider, status, cwd, updatedAt, createdAt, lastUserMessageAt },
-      project: project ? { projectName: project.projectName, workspaceName: project.workspaceName } : previous?.project,
+      agent: { id, title, provider, status, cwd, workspaceId: workspaceId ?? previous?.agent.workspaceId, updatedAt, createdAt, lastUserMessageAt },
+      project: project ? { projectName: project.projectName, workspaceName: project.workspaceName, branch } : previous?.project,
     });
     if (Array.isArray(agent.pendingPermissions)) {
       forgetPermissions(id);

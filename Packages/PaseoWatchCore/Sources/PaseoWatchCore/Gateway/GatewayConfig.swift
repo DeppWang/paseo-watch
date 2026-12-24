@@ -50,7 +50,7 @@ public struct GatewayConfigStore: GatewayConfigurationStorage {
         if url?.isEmpty == false || token?.isEmpty == false {
             guard let url, let base = URL(string: url), let token else { throw ConfigError.invalid }
             let config = try GatewayConfig(baseURL: base, token: token)
-            if (try? loadSaved()) != config { try save(config) }
+            if (try? loadSaved()) != config { try? save(config) }
             return config
         }
         return try loadSaved()
@@ -69,7 +69,7 @@ public struct GatewayConfigStore: GatewayConfigurationStorage {
         readQuery[kSecMatchLimit as String] = kSecMatchLimitOne
         var value: CFTypeRef?
         let status = SecItemCopyMatching(readQuery as CFDictionary, &value)
-        if status == errSecItemNotFound { return nil }
+        if status == errSecItemNotFound || status == errSecMissingEntitlement { return nil }
         guard status == errSecSuccess else { throw ConfigError.keychain(status) }
         guard let data = value as? Data else { throw ConfigError.invalid }
         return try JSONDecoder().decode(GatewayConfig.self, from: data)

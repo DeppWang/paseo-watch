@@ -10,6 +10,7 @@
 		000000000000000000000034 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000033 /* Assets.xcassets */; };
 		00000000000000000000000B /* AgentChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000004 /* AgentChatView.swift */; };
 		00000000000000000000000C /* AgentListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000005 /* AgentListView.swift */; };
+		C306B6BA4B14449685E58DA1 /* WorkspaceAgentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C306B6BA4B14449685E58DA2 /* WorkspaceAgentsView.swift */; };
 		00000000000000000000000D /* PaseoWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000006 /* PaseoWatchApp.swift */; };
 		00000000000000000000000E /* PermissionSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000007 /* PermissionSheetView.swift */; };
 		000000000000000000000011 /* PaseoWatchCore in Frameworks */ = {isa = PBXBuildFile; productRef = 00000000000000000000000A /* PaseoWatchCore */; };
@@ -47,6 +48,7 @@
 		000000000000000000000002 /* Packages/PaseoWatchCore/Package.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Packages/PaseoWatchCore/Package.swift; sourceTree = "<group>"; };
 		000000000000000000000004 /* AgentChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentChatView.swift; sourceTree = "<group>"; };
 		000000000000000000000005 /* AgentListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentListView.swift; sourceTree = "<group>"; };
+		C306B6BA4B14449685E58DA2 /* WorkspaceAgentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceAgentsView.swift; sourceTree = "<group>"; };
 		000000000000000000000006 /* PaseoWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaseoWatchApp.swift; sourceTree = "<group>"; };
 		000000000000000000000007 /* PermissionSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionSheetView.swift; sourceTree = "<group>"; };
 		000000000000000000000009 /* PaseoWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = PaseoWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -73,6 +75,7 @@
 			children = (
 				000000000000000000000004 /* AgentChatView.swift */,
 				000000000000000000000005 /* AgentListView.swift */,
+				C306B6BA4B14449685E58DA2 /* WorkspaceAgentsView.swift */,
 				000000000000000000000006 /* PaseoWatchApp.swift */,
 				000000000000000000000007 /* PermissionSheetView.swift */,
 				000000000000000000000031 /* NewAgentView.swift */,
@@ -197,6 +200,7 @@
 			files = (
 				00000000000000000000000B /* AgentChatView.swift in Sources */,
 				00000000000000000000000C /* AgentListView.swift in Sources */,
+				C306B6BA4B14449685E58DA1 /* WorkspaceAgentsView.swift in Sources */,
 				00000000000000000000000D /* PaseoWatchApp.swift in Sources */,
 				00000000000000000000000E /* PermissionSheetView.swift in Sources */,
 				000000000000000000000032 /* NewAgentView.swift in Sources */,
