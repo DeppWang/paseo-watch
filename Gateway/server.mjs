@@ -26,7 +26,8 @@ function hostSession({ send, close, discover, requestTimeout }) {
   const permissions = new Map();
   const pending = new Map();
   const permissionKey = (agentId, requestId) => JSON.stringify([agentId, requestId]);
-  let bootstrapID, serverId;
+  const workspaceState = new Map();
+  let bootstrapID, workspaceBootstrapID, serverId;
   let connected = false;
 
   function finish(key, error, value) {
@@ -38,12 +39,12 @@ function hostSession({ send, close, discover, requestTimeout }) {
     else waiter.resolve(value);
   }
 
-  function request(message, expected, key = message.requestId) {
+  function request(message, expected, key = message.requestId, timeout = requestTimeout) {
     if (!connected) return Promise.reject(new RequestError(503, 'Daemon is offline.'));
     if (pending.has(key)) return Promise.reject(new RequestError(409, 'Request is already pending.'));
     if (pending.size >= 64) return Promise.reject(new RequestError(503, 'Too many pending requests.'));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => finish(key, new RequestError(504, 'Daemon reply timed out.')), requestTimeout);
+      const timer = setTimeout(() => finish(key, new RequestError(504, 'Daemon reply timed out.')), timeout);
       pending.set(key, { resolve, reject, timer, expected });
       try { send({ type: 'session', message }); }
       catch { finish(key, new RequestError(503, 'Could not send to daemon.')); }
@@ -62,6 +63,13 @@ function hostSession({ send, close, discover, requestTimeout }) {
     }
   }
 
+  function rememberWorkspace(workspace) {
+    workspaceState.set(workspace.id, {
+      pinnedAt: workspace.pinnedAt ?? null,
+      workspaceStatus: workspace.status ?? null,
+    });
+  }
+
   function upsert(agent, project) {
     if (typeof agent?.id !== 'string') return;
     if (agent.archivedAt) {
@@ -74,7 +82,8 @@ function hostSession({ send, close, discover, requestTimeout }) {
     const currentBranch = project?.checkout?.currentBranch;
     const branch = typeof currentBranch === 'string' ? currentBranch.trim() || undefined : undefined;
     agents.set(id, {
-      agent: { id, title, provider, status, cwd, workspaceId: workspaceId ?? previous?.agent.workspaceId, updatedAt, createdAt, lastUserMessageAt },
+      agent: { requiresAttention: Boolean(agent.requiresAttention), attentionReason: agent.attentionReason ?? null,
+        attentionTimestamp: agent.attentionTimestamp ?? null, id, title, provider, status, cwd, workspaceId: workspaceId ?? previous?.agent.workspaceId, updatedAt, createdAt, lastUserMessageAt },
       project: project ? { projectName: project.projectName, workspaceName: project.workspaceName, branch } : previous?.project,
     });
     if (Array.isArray(agent.pendingPermissions)) {
@@ -98,7 +107,11 @@ function hostSession({ send, close, discover, requestTimeout }) {
           bootstrapID = randomUUID();
           send({ type: 'session', message: {
             type: 'fetch_agents_request', requestId: bootstrapID, scope: 'active',
-            order: 'updated_at', page: { limit: 100 }, subscribe: {},
+            order: 'updated_at', page: { limit: 100 }, filter: { excludeSubagents: true }, subscribe: {},
+          } });
+          workspaceBootstrapID = randomUUID();
+          send({ type: 'session', message: {
+            type: 'fetch_workspaces_request', requestId: workspaceBootstrapID, page: { limit: 100 }, subscribe: {},
           } });
           discover?.();
         }
@@ -107,6 +120,15 @@ function hostSession({ send, close, discover, requestTimeout }) {
         if (id !== bootstrapID) return;
         for (const entry of payload.entries ?? []) upsert(entry.agent, entry.project);
         connected = true;
+        return;
+      case 'fetch_workspaces_response':
+        if (id !== workspaceBootstrapID) break;
+        for (const workspace of payload.entries ?? []) rememberWorkspace(workspace);
+        return;
+      case 'workspace_update':
+        if (payload.kind === 'upsert' && payload.workspace?.id) {
+          rememberWorkspace(payload.workspace);
+        } else if (payload.kind === 'remove') workspaceState.delete(payload.id);
         return;
       case 'agent_update':
         if (payload.kind === 'upsert') upsert(payload.agent, payload.project);
@@ -145,7 +167,7 @@ function hostSession({ send, close, discover, requestTimeout }) {
   }
 
   return {
-    handle, request, agents, permissions,
+    handle, request, agents, permissions, workspaceState,
     get connected() { return connected; },
     get serverId() { return serverId; },
     clear() {
@@ -153,6 +175,8 @@ function hostSession({ send, close, discover, requestTimeout }) {
       bootstrapID = undefined;
       serverId = undefined;
       agents.clear();
+      workspaceState.clear();
+      workspaceBootstrapID = undefined;
       permissions.clear();
       for (const key of pending.keys()) finish(key, new RequestError(503, 'Daemon disconnected.'));
     },
@@ -358,7 +382,10 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
       const activity = agent => Math.max(0, ...[agent.updatedAt, agent.createdAt, agent.lastUserMessageAt]
         .map(value => Date.parse(value)).filter(Number.isFinite));
       const priority = row => Number(waiting.has(key(row.serverId, row.agent.id)));
-      const agents = collect('agents').sort((a, b) => priority(b) - priority(a) ||
+      const agents = collect('agents').map(row => ({
+        ...row, project: { ...row.project,
+          pinnedAt: null, workspaceStatus: null, ...select(row.serverId).workspaceState.get(row.agent.workspaceId) },
+      })).sort((a, b) => priority(b) - priority(a) ||
         activity(b.agent) - activity(a.agent));
       return { serverId: local.serverId ?? null, connected: local.connected, hosts: directoryEntries(), agents, permissions };
     },
@@ -550,7 +577,7 @@ export function createGateway({
         }
         return reply(200, { archived: true });
       }
-      const route = /^\/v1\/agents\/([^/]+)\/(timeline|messages|cancel)$/.exec(path);
+      const route = /^\/v1\/agents\/([^/]+)\/(timeline|messages|cancel|ack)$/.exec(path);
       if (route) {
         const agentId = required(decodeURIComponent(route[1]));
         if (req.method === 'GET' && route[2] === 'timeline') {
@@ -564,6 +591,20 @@ export function createGateway({
           }, ['send_agent_message_response']);
           if (!payload.accepted || payload.error) throw new RequestError(422, 'Daemon could not send the message.');
           return reply(200, { accepted: true });
+        }
+        if (req.method === 'POST' && route[2] === 'ack') {
+          const body = await readBody(req, true);
+          const session = daemon.select(body.serverId);
+          const original = session.agents.get(agentId)?.agent;
+          try {
+            await session.request({ type: 'clear_agent_attention', agentId, requestId: randomUUID() },
+              ['clear_agent_attention_response'], undefined, Math.min(requestTimeout, 5000));
+          } catch (error) {
+            if (!(error instanceof RequestError) || ![502, 504].includes(error.status)) throw error;
+          }
+          const current = session.agents.get(agentId)?.agent;
+          if (current && current.attentionTimestamp === original?.attentionTimestamp) current.requiresAttention = false;
+          return reply(200, { cleared: true });
         }
         if (req.method === 'POST' && route[2] === 'cancel') {
           const body = await readBody(req, true);

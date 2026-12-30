@@ -214,77 +214,27 @@ final class GatewayTests: XCTestCase {
     }
 
     @MainActor
-    func testUnreadCompletionClearsOnOpenAndArchiveAndSkipsOpenChat() async throws {
+    func testServerAttentionClearsAfterDesktopUpdateAndWatchAcknowledgment() async throws {
         let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
                                        token: "test-token-unread-completion")
         let mock = GatewayMock()
-        let suite = "PaseoWatchTests." + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
-                                    timelineInterval: .milliseconds(25), preferences: defaults)
-        defer {
-            store.disconnect()
-            defaults.removePersistentDomain(forName: suite)
-        }
-        await mock.setSnapshotStatus("running")
+        await mock.setPending(false)
+        await mock.setAttention(true)
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock })
+        defer { store.disconnect() }
         store.becameActive()
-        try await wait { store.agents.first?.isRunning == true }
-        XCTAssertFalse(store.isUnreadCompleted("a"))
-        await mock.setSnapshotStatus("idle")
-        await store.refreshAgents()
+        try await wait { store.isConnected }
         XCTAssertTrue(store.isUnreadCompleted("a"))
-
-        await mock.setTimelineStatus("running")
+        await mock.setAttention(false)
+        await store.refreshAgents()
+        XCTAssertFalse(store.isUnreadCompleted("a"))
+        await mock.setAttention(true)
+        await store.refreshAgents()
         store.openTimeline(agentId: "a")
         XCTAssertFalse(store.isUnreadCompleted("a"))
-        try await wait { store.agents.first?.isRunning == true }
-        await mock.setTimelineStatus("idle")
-        try await wait { store.agents.first?.isRunning == false }
-        XCTAssertFalse(store.isUnreadCompleted("a"))
-        store.closeTimeline(agentId: "a")
-        await store.refreshAgents()
-        XCTAssertFalse(store.isUnreadCompleted("a"))
-
-        await mock.setSnapshotStatus("running")
-        await store.refreshAgents()
-        await mock.setSnapshotStatus("idle")
-        await store.refreshAgents()
-        XCTAssertTrue(store.isUnreadCompleted("a"))
-        let archived = await store.archiveAgent(agentId: "a")
-        XCTAssertTrue(archived)
-        XCTAssertFalse(store.isUnreadCompleted("a"))
-        XCTAssertTrue(store.agents.isEmpty)
-    }
-
-    @MainActor
-    func testUnreadCompletionSurvivesRestartForPreviouslySeenAgent() async throws {
-        let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
-                                       token: "test-token-unread-restart")
-        let mock = GatewayMock()
-        let suite = "PaseoWatchTests." + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let first = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
-                                    preferences: defaults)
-        await mock.setSnapshotStatus("idle", updatedAt: "2026-01-01T12:00:00.123Z")
-        first.becameActive()
-        try await wait { first.isConnected }
-        XCTAssertFalse(first.isUnreadCompleted("a"))
-        first.openTimeline(agentId: "a")
-        first.disconnect()
-
-        await mock.setSnapshotStatus("idle", updatedAt: Date.now.addingTimeInterval(60).ISO8601Format())
-        let restarted = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
-                                        preferences: defaults)
-        defer { restarted.disconnect() }
-        restarted.becameActive()
-        try await wait { restarted.isConnected }
-        XCTAssertTrue(restarted.isUnreadCompleted("a"))
-        restarted.openTimeline(agentId: "a")
-        XCTAssertFalse(restarted.isUnreadCompleted("a"))
-        restarted.closeTimeline(agentId: "a")
-        await restarted.refreshAgents()
-        XCTAssertFalse(restarted.isUnreadCompleted("a"))
+        try await wait { store.agents.first?.requiresAttention == false }
+        let operations = await mock.operations
+        XCTAssertTrue(operations.contains("ack"))
     }
 
     @MainActor
@@ -292,14 +242,8 @@ final class GatewayTests: XCTestCase {
         let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
                                        token: "test-token-multiple-hosts")
         let mock = MultiHostGatewayMock()
-        let suite = "PaseoWatchTests." + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
-                                    preferences: defaults)
-        defer {
-            store.disconnect()
-            defaults.removePersistentDomain(forName: suite)
-        }
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock })
+        defer { store.disconnect() }
         store.becameActive()
         try await wait { store.isConnected }
         XCTAssertEqual(store.onlineHostCount, 2)
@@ -312,7 +256,7 @@ final class GatewayTests: XCTestCase {
         await mock.complete()
         await store.refreshAgents()
         XCTAssertTrue(store.isUnreadCompleted("same", serverId: "mini"))
-        XCTAssertTrue(store.isUnreadCompleted("same", serverId: "air"))
+        XCTAssertFalse(store.isUnreadCompleted("same", serverId: "air"))
         store.openTimeline(agentId: "same", serverId: "air")
         XCTAssertTrue(store.isUnreadCompleted("same", serverId: "mini"))
         XCTAssertFalse(store.isUnreadCompleted("same", serverId: "air"))
@@ -328,6 +272,7 @@ final class GatewayTests: XCTestCase {
         XCTAssertTrue(store.agents.contains { $0.id == "same" && $0.serverId == "mini" })
         let operations = await mock.routedOperations
         XCTAssertTrue(operations.contains("create:air"))
+        XCTAssertTrue(operations.contains("ack:air"))
         XCTAssertTrue(operations.contains("timeline:air"))
         XCTAssertTrue(operations.contains("message:air"))
         XCTAssertTrue(operations.contains("archive:air"))
@@ -345,11 +290,8 @@ final class GatewayTests: XCTestCase {
         let config = try GatewayConfig(baseURL: XCTUnwrap(URL(string: "https://gateway.example")),
                                        token: "test-token-workspace-groups")
         let mock = MultiHostGatewayMock(workspaceFixture: true)
-        let suite = "PaseoWatchTests." + UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock },
-                                    preferences: defaults)
-        defer { store.disconnect(); defaults.removePersistentDomain(forName: suite) }
+        let store = PaseoWatchStore(gatewayStorage: ConfigFixture(config: config), gatewayFactory: { _ in mock })
+        defer { store.disconnect() }
         store.becameActive()
         try await wait { store.isConnected }
         await mock.complete()
@@ -359,29 +301,30 @@ final class GatewayTests: XCTestCase {
                        [.permission, .running, .unreadCompleted, .error])
         XCTAssertEqual(store.attentionAgents.map(\.id), ["same", "other", "same", "misc"])
         let groups = store.workspaceGroups
-        XCTAssertEqual(groups.map(\.title), ["Shared · Work", "Recent", "Shared · Work", "misc", "legacy", "legacy"])
-        XCTAssertEqual(groups.prefix(4).map { store.highestAttention(in: $0) },
-                       [.permission, .running, .unreadCompleted, .error])
-        XCTAssertEqual(groups[0].workspaceId, groups[2].workspaceId)
-        XCTAssertNotEqual(groups[0].id, groups[2].id)
-        XCTAssertNotEqual(groups[4].id, groups[5].id)
-        XCTAssertEqual(groups[2].agents.map(\.id), ["same", "quiet"])
-        XCTAssertEqual(store.workspaceGroup(id: groups[0].id)?.serverId, "air")
-
-        XCTAssertEqual(compactHostLabel("MacBook Air"), "Air")
+        XCTAssertEqual(groups.map(\.title), ["Shared · Work", "Recent", "legacy", "legacy", "misc", "Shared · Work"])
+        XCTAssertEqual(store.pinnedWorkspaceGroups.map(\.serverId), ["mini", "air"])
+        XCTAssertEqual(store.unpinnedWorkspaceGroups.map(\.title), ["Recent", "legacy", "legacy", "misc"])
+        XCTAssertEqual(groups[0].agents.map(\.id), ["quiet", "same"])
+        XCTAssertNotEqual(groups[0].id, groups[5].id)
+        XCTAssertNotEqual(groups[2].id, groups[3].id)
+        XCTAssertEqual(compactHostLabel("Mac mini"), "mini")
         XCTAssertEqual(compactHostLabel("macbook air", branch: "main"), "Air · main")
-        XCTAssertEqual(compactHostLabel("Mac mini"), "Mac mini")
-        XCTAssertEqual(groups[0].branch, "main")
-        XCTAssertEqual(groups[0].agents.first?.branch, "main")
-        XCTAssertEqual(groups[2].branch, "feat/workspaces")
-        XCTAssertNil(groups[4].branch)
-
-        let projects = store.workspaceProjectGroups
-        XCTAssertEqual(projects.map(\.title), ["Shared", "Recent", "其他"])
-        XCTAssertEqual(projects.first?.workspaces.map(\.serverId), ["air", "mini"])
-        XCTAssertEqual(projects.first?.workspaces.map(\.workspaceTitle), ["Work", "Work"])
-        XCTAssertEqual(projects.first?.workspaces.map(\.id), [groups[0].id, groups[2].id])
-        XCTAssertEqual(projects.last?.workspaces.map(\.workspaceTitle), ["misc", "legacy", "legacy"])
+        XCTAssertEqual(groups[0].branch, "feat/workspaces")
+        XCTAssertEqual(groups[5].branch, "main")
+        XCTAssertEqual(groups[0].workspaceStatus, "done")
+        XCTAssertEqual(store.highestAttention(in: groups[0]), .idle)
+        XCTAssertEqual(groups[5].agents.first?.workspaceStatus, "attention")
+        XCTAssertEqual(store.highestAttention(in: groups[5]), .unreadCompleted)
+        XCTAssertEqual(store.attention(for: AgentSummary(id: "read-error", title: "Agent", status: "error")), .idle)
+        XCTAssertEqual(groups[0].workspaceTitle, "Work")
+        XCTAssertEqual(groups[0].subtitle, "mini · Shared · feat/workspaces")
+        XCTAssertEqual(groups[5].subtitle, "Air · Shared · main")
+        XCTAssertEqual(groups[1].workspaceTitle, "Recent")
+        XCTAssertEqual(groups[2].workspaceTitle, "legacy")
+        XCTAssertEqual(groups[2].subtitle, "mini")
+        let unnamed = AgentWorkspaceGroup(id: "unnamed", agents: [AgentSummary(id: "unnamed", title: "Agent")])
+        XCTAssertEqual(unnamed.workspaceTitle, "其他")
+        XCTAssertTrue(unnamed.subtitle.isEmpty)
     }
 
     @MainActor
@@ -405,6 +348,8 @@ private actor GatewayMock: GatewayClient {
     var pending = true
     var timelineStatus = "idle"
     var snapshotStatus = "idle"
+    var requiresAttention = false
+    func setAttention(_ value: Bool) { requiresAttention = value }
     var updatedAt: String?
 
     func setSnapshotStatus(_ status: String, updatedAt: String? = nil) {
@@ -417,7 +362,7 @@ private actor GatewayMock: GatewayClient {
     func conditionalRequest(_ operation: GatewayRequest, ifNoneMatch: String?) async throws
         -> GatewayConditionalResponse<Object> {
         let result = try await request(operation)
-        let etag = "mock-\(pending)-\(timelineStatus)-\(snapshotStatus)-\(updatedAt ?? "")-\(archived)"
+        let etag = "mock-\(requiresAttention)-\(pending)-\(timelineStatus)-\(snapshotStatus)-\(updatedAt ?? "")-\(archived)"
         if etag == ifNoneMatch {
             operations.append("304")
             return .notModified
@@ -439,7 +384,7 @@ private actor GatewayMock: GatewayClient {
         switch operation {
         case .snapshot:
             operations.append("snapshot")
-            var agent: Object = ["id": .string("a"), "status": .string(snapshotStatus)]
+            var agent: Object = ["id": .string("a"), "status": .string(snapshotStatus), "requiresAttention": .bool(requiresAttention)]
             if let updatedAt { agent["updatedAt"] = .string(updatedAt) }
             return [
                 "connected": .bool(true), "serverId": .string("mini"),
@@ -471,6 +416,10 @@ private actor GatewayMock: GatewayClient {
             operations.append("create")
             return ["agentId": .string("new"), "agent": .object(["id": .string("new")])]
         case .message: operations.append("message")
+        case .ack:
+            operations.append("ack")
+            requiresAttention = false
+            return ["cleared": .bool(true)]
         case .cancel: operations.append("cancel")
         case .archive(let id, _):
             guard id == "a" else { throw GatewayHTTPClient.ClientError.http(422) }
@@ -536,9 +485,11 @@ private actor MultiHostGatewayMock: GatewayClient {
             func row(_ id: String, _ host: String, _ project: String?, _ day: Int,
                      state: String? = nil, workspace: String? = nil, cwd: String? = nil) -> PaseoWireMessages.Value {
                 var row: Object = [
-                    "serverId": .string(host), "hostLabel": .string(host),
+                    "serverId": .string(host), "hostLabel": .string(host == "air" ? "MacBook Air" : "Mac mini"),
                     "agent": .object([
                         "id": .string(id), "status": .string(state ?? status),
+                        "requiresAttention": .bool((id == "same" && status == "idle") || state == "error"),
+                        "attentionReason": state == "error" ? .string("error") : .null,
                         "updatedAt": .string("2026-01-0\(day)T00:00:00Z"),
                         "workspaceId": workspace.map(PaseoWireMessages.Value.string) ?? .null,
                         "cwd": cwd.map(PaseoWireMessages.Value.string) ?? .null,
@@ -548,6 +499,8 @@ private actor MultiHostGatewayMock: GatewayClient {
                     var details: Object = ["projectName": .string(project)]
                     if workspace == "shared" {
                         details["workspaceName"] = .string("Work")
+                        details["workspaceStatus"] = .string(host == "mini" ? "done" : "attention")
+                        details["pinnedAt"] = .string("2026-01-01T00:00:00Z")
                         details["branch"] = .string(host == "air" ? "main" : "feat/workspaces")
                     }
                     row["project"] = .object(details)
@@ -590,6 +543,9 @@ private actor MultiHostGatewayMock: GatewayClient {
                     "type": .string("assistant_message"), "text": .string(host ?? "local"),
                 ])]),
             ])]
+        case .ack(_, let host):
+            record("ack", host)
+            return ["cleared": .bool(true)]
         case .message(_, _, _, let host):
             record("message", host)
             return [:]

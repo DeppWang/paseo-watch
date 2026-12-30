@@ -42,6 +42,7 @@ public enum GatewayRequest: Sendable {
     case create(workspaceId: String, cwd: String, provider: String, prompt: String, serverId: String? = nil)
     case timeline(agentId: String, limit: Int = 15, beforeCursor: TimelineCursor? = nil, serverId: String? = nil)
     case message(agentId: String, text: String, messageId: String, serverId: String? = nil)
+    case ack(agentId: String, serverId: String? = nil)
     case cancel(agentId: String, serverId: String? = nil)
     case archive(agentId: String, serverId: String? = nil)
     case permission(requestId: String, agentId: String, behavior: PaseoWireMessages.PermissionBehavior, serverId: String? = nil)
@@ -187,6 +188,10 @@ public struct GatewayHTTPClient: GatewayClient {
             serverId = host
             path = ["agents", id, "messages"]
             body = ["text": .string(text), "messageId": .string(message)]
+        case .ack(let id, let host):
+            serverId = host
+            path = ["agents", id, "ack"]
+            body = [:]
         case .cancel(let id, let host):
             serverId = host
             path = ["agents", id, "cancel"]

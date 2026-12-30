@@ -47,22 +47,14 @@ struct AgentListView: View {
                 EmptyView()
             }
 
-            let attention = store.attentionAgents
-            if !attention.isEmpty {
-                Section("需关注") {
-                    ForEach(attention, id: \.hostID) { agent in
-                        WatchAgentRow(store: store, agent: agent,
-                                      subtitle: [agent.projectName, compactHostLabel(agent.hostLabel, branch: agent.branch)].compactMap { $0 }.joined(separator: " · "))
-                    }
+            let pinned = store.pinnedWorkspaceGroups
+            if !pinned.isEmpty {
+                Section("置顶") {
+                    ForEach(pinned) { workspaceRow($0) }
                 }
             }
-
-            ForEach(store.workspaceProjectGroups) { project in
-                Section(header: Text(project.title)) {
-                    ForEach(project.workspaces) { group in
-                        workspaceRow(group)
-                    }
-                }
+            Section("工作区") {
+                ForEach(store.unpinnedWorkspaceGroups) { workspaceRow($0) }
             }
         }
         .refreshable { await store.refreshAgents() }
@@ -92,8 +84,8 @@ struct AgentListView: View {
                 AgentStatusDot(attention: store.highestAttention(in: group))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(group.workspaceTitle).lineLimit(1)
-                    if let host = compactHostLabel(group.hostLabel, branch: group.branch) {
-                        Text(host).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    if !group.subtitle.isEmpty {
+                        Text(group.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                     }
                 }
                 Spacer(minLength: 2)

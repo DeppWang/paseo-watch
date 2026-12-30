@@ -9,7 +9,7 @@ import { createGateway } from './server.mjs';
 
 const TOKEN = 'local-test-token-0123456789';
 const agent = (id, updatedAt, pendingPermissions = []) => ({
-  id, title: id, workspaceId: 'w', status: 'running', provider: 'codex', updatedAt, pendingPermissions,
+  id, title: id, workspaceId: 'w', requiresAttention: id === 'a', status: 'running', provider: 'codex', updatedAt, pendingPermissions,
 });
 
 async function listen(server) {
@@ -39,6 +39,7 @@ function respond(packet, requests, send, top) {
       send('rpc_error', { requestId, error: 'unsupported' });
       break;
     case 'fetch_agents_request':
+      assert.deepEqual(message.filter, { excludeSubagents: true });
       send('fetch_agents_response', { requestId, entries: [
         { agent: agent('a', '2026-01-01T00:00:00Z', [{ id: 'p1', name: 'Shell' }]),
           project: { projectName: 'Shared', checkout: { currentBranch: 'main' } } },
@@ -47,8 +48,12 @@ function respond(packet, requests, send, top) {
       ] });
       send('agent_update', { kind: 'upsert', agent: agent('c', '2026-01-03T00:00:00Z') });
       break;
+    case 'clear_agent_attention':
+      send('clear_agent_attention_response', { requestId, agentId, agents: [] });
+      break;
     case 'fetch_workspaces_request':
-      send('fetch_workspaces_response', { requestId, entries: [{ id: 'w', name: 'Workspace', workspaceDirectory: '/tmp/work' }] });
+      send('fetch_workspaces_response', { requestId, entries: [{ id: 'w', name: 'Workspace',
+        workspaceDirectory: '/tmp/work', status: 'attention', pinnedAt: '2026-01-01T00:00:00Z' }] });
       break;
     case 'create_agent_request':
       if (message.initialPrompt === 'reject') {
@@ -398,6 +403,20 @@ test('aggregates connected hosts and routes operations by server ID', async t =>
   assert.ok(timeline.entries.length);
   assert.equal(timeline.permissions.length, 2);
   assert.ok(requests.some(message => message.type === 'fetch_agent_timeline_request'));
+  const remoteAgent = () => call('snapshot').then(result => result.agents.find(row =>
+    row.agent.id === 'a' && row.serverId === 'air'));
+  assert.equal((await remoteAgent()).agent.requiresAttention, true);
+  assert.equal((await remoteAgent()).project.workspaceStatus, 'attention');
+  assert.equal((await remoteAgent()).project.pinnedAt, '2026-01-01T00:00:00Z');
+  emit('hosts.route.frame', { subscriptionId: routeId, binary: false, data: JSON.stringify({
+    type: 'session', message: { type: 'workspace_update', payload: { kind: 'upsert', workspace: { id: 'w', pinnedAt: null, status: 'done' } } },
+  }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await remoteAgent()).project.pinnedAt, null);
+  assert.equal((await remoteAgent()).project.workspaceStatus, 'done');
+  assert.deepEqual(await call('agents/a/ack', 'POST', { serverId: 'air' }), { cleared: true });
+  assert.equal(requests.at(-1).type, 'clear_agent_attention');
+  assert.equal((await remoteAgent()).agent.requiresAttention, false);
   await call('agents/a/messages', 'POST', { text: 'Hello', messageId: 'm', serverId: 'air' });
   assert.equal(requests.at(-1).type, 'send_agent_message_request');
   await call('permissions/p1', 'POST', { serverId: 'air', agentId: 'a', behavior: 'allow' });

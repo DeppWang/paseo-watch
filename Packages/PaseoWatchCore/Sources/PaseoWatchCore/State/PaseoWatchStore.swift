@@ -17,7 +17,7 @@ public final class PaseoWatchStore {
         var hasOlder: Bool
         var cursor: TimelineCursor?
     }
-    public private(set) var unreadCompletedAgentIDs: Set<HostResourceID> = []
+    private var acknowledging: Set<HostResourceID> = []
     public private(set) var onlineHostCount = 0
     public private(set) var permissions: [PermissionRequest] = []
     public private(set) var workspaces: [WorkspaceSummary] = []
@@ -27,9 +27,6 @@ public final class PaseoWatchStore {
     public private(set) var agentCreationError: String?
     public var actionError: String?
 
-    private static let lastSeenKey = "PaseoWatch.agentLastSeenAt"
-    @ObservationIgnored private let preferences: UserDefaults
-    @ObservationIgnored private var lastSeenAt: [String: TimeInterval]
     private var entries: [AgentSummary] = []
     @ObservationIgnored private let storage: any GatewayConfigurationStorage
     @ObservationIgnored private let factory: @Sendable (GatewayConfig) -> any GatewayClient
@@ -57,11 +54,8 @@ public final class PaseoWatchStore {
         gatewayFactory: @escaping @Sendable (GatewayConfig) -> any GatewayClient = { GatewayHTTPClient(config: $0) },
         idleSnapshotInterval: Duration = .seconds(15),
         runningSnapshotInterval: Duration = .seconds(8),
-        timelineInterval: Duration = .seconds(4),
-        preferences: UserDefaults = .standard
+        timelineInterval: Duration = .seconds(4)
     ) {
-        self.preferences = preferences
-        lastSeenAt = preferences.dictionary(forKey: Self.lastSeenKey) as? [String: TimeInterval] ?? [:]
         storage = gatewayStorage
         factory = gatewayFactory
         self.idleSnapshotInterval = idleSnapshotInterval
@@ -103,6 +97,14 @@ public final class PaseoWatchStore {
     }
 
     public func highestAttention(in group: AgentWorkspaceGroup) -> AgentAttention {
+        switch group.workspaceStatus {
+        case "needs_input": return .permission
+        case "failed": return .error
+        case "running", "waiting": return .running
+        case "attention": return .unreadCompleted
+        case "done": return .idle
+        default: break
+        }
         let waiting = Set(permissions.map(\.id.hostID))
         return group.agents.map { attention(for: $0, waiting: waiting) }.max() ?? .idle
     }
@@ -113,8 +115,7 @@ public final class PaseoWatchStore {
     }
 
     public var workspaceGroups: [AgentWorkspaceGroup] {
-        let waiting = Set(permissions.map(\.id.hostID))
-        let grouped = Dictionary(grouping: rankedAgents(waiting: waiting)) { agent in
+        let grouped = Dictionary(grouping: entries.sorted { ($0.activityAt ?? .distantPast) > ($1.activityAt ?? .distantPast) }) { agent in
             let host = agent.serverId.map { "\($0.utf8.count):\($0)" } ?? "-"
             let key = agent.workspaceId.map { "id:\($0)" }
                 ?? "fallback:\(agent.cwd ?? agent.workspace ?? agent.projectName ?? "other")"
@@ -122,32 +123,17 @@ public final class PaseoWatchStore {
         }
         let ranked = grouped.map { id, agents in
             (group: AgentWorkspaceGroup(id: id, agents: agents),
-             priority: attention(for: agents[0], waiting: waiting),
              date: agents.compactMap(\.activityAt).max() ?? .distantPast)
         }
         return ranked.sorted { lhs, rhs in
-            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
             if lhs.date != rhs.date { return lhs.date > rhs.date }
             if lhs.group.title != rhs.group.title { return lhs.group.title < rhs.group.title }
             return lhs.group.id < rhs.group.id
         }.map(\.group)
     }
 
-    public var workspaceProjectGroups: [WorkspaceProjectGroup] {
-        let waiting = Set(permissions.map(\.id.hostID))
-        let projects = Dictionary(grouping: workspaceGroups) { $0.projectName ?? "其他" }
-        let ranked = projects.map { title, workspaces in
-            let agents = workspaces.flatMap(\.agents)
-            return (group: WorkspaceProjectGroup(title: title, workspaces: workspaces),
-                    priority: agents.map { attention(for: $0, waiting: waiting) }.max() ?? .idle,
-                    date: agents.compactMap(\.activityAt).max() ?? .distantPast)
-        }
-        return ranked.sorted { lhs, rhs in
-            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
-            if lhs.date != rhs.date { return lhs.date > rhs.date }
-            return lhs.group.title < rhs.group.title
-        }.map(\.group)
-    }
+    public var pinnedWorkspaceGroups: [AgentWorkspaceGroup] { workspaceGroups.filter(\.isPinned) }
+    public var unpinnedWorkspaceGroups: [AgentWorkspaceGroup] { workspaceGroups.filter { !$0.isPinned } }
 
     public func workspaceGroup(id: String) -> AgentWorkspaceGroup? {
         workspaceGroups.first { $0.id == id }
@@ -156,8 +142,10 @@ public final class PaseoWatchStore {
     private func attention(for agent: AgentSummary, waiting: Set<HostResourceID>) -> AgentAttention {
         if waiting.contains(agent.hostID) { return .permission }
         if agent.isRunning { return .running }
-        if unreadCompletedAgentIDs.contains(agent.hostID) { return .unreadCompleted }
-        return agent.status == "error" ? .error : .idle
+        if agent.status == "error" {
+            return agent.requiresAttention && agent.attentionReason == "error" ? .error : .idle
+        }
+        return agent.requiresAttention && !acknowledging.contains(agent.hostID) ? .unreadCompleted : .idle
     }
 
     private func rankedAgents(waiting: Set<HostResourceID>) -> [AgentSummary] {
@@ -237,7 +225,7 @@ public final class PaseoWatchStore {
         archiving = []
         entries = []
         onlineHostCount = 0
-        unreadCompletedAgentIDs = []
+        acknowledging = []
         permissions = []
         workspaces = []
         timelineCache = [:]
@@ -322,23 +310,38 @@ public final class PaseoWatchStore {
     }
 
     public func isUnreadCompleted(_ agentId: String, serverId: String? = nil) -> Bool {
-        unreadCompletedAgentIDs.contains(.init(serverId: serverId, resourceId: agentId))
+        let id = HostResourceID(serverId: serverId, resourceId: agentId)
+        return entries.first { $0.hostID == id }.map { attention(for: $0) == .unreadCompleted } ?? false
     }
 
-    private func markAgentSeen(_ agentId: HostResourceID, updatedAt: Date? = nil) {
-        unreadCompletedAgentIDs.remove(agentId)
-        let activity = updatedAt ?? entries.first(where: { $0.hostID == agentId })?.updatedAt
-        lastSeenAt[agentId.storageKey] = max(Date.now.timeIntervalSince1970, activity?.timeIntervalSince1970 ?? 0,
-                                  lastSeenAt[agentId.storageKey] ?? 0)
-        preferences.set(lastSeenAt, forKey: Self.lastSeenKey)
+    private func acknowledge(_ id: HostResourceID) {
+        guard entries.first(where: { $0.hostID == id })?.requiresAttention == true,
+              acknowledging.insert(id).inserted else { return }
+        let token = generation
+        Task {
+            defer { if token == generation { acknowledging.remove(id) } }
+            do {
+                _ = try await request(.ack(agentId: id.resourceId, serverId: id.serverId))
+                guard token == generation else { return }
+                if let index = entries.firstIndex(where: { $0.hostID == id }) {
+                    entries[index] = replacing(entries[index], requiresAttention: false)
+                }
+                snapshotETag = nil
+            } catch {
+                if token == generation,
+                   (error as? GatewayHTTPClient.ClientError) != .http(404) {
+                    actionError = errorMessage(error)
+                }
+            }
+        }
     }
 
     public func openTimeline(agentId: String, serverId: String? = nil) {
         let identity = HostResourceID(serverId: serverId, resourceId: agentId)
         guard activeAgentID != identity else { return }
         activeAgentID = identity
-        markAgentSeen(identity)
         pauseSnapshots()
+        acknowledge(identity)
         timelineETag = nil
         olderRequest = nil
         isLoadingOlderMessages = false
@@ -349,7 +352,6 @@ public final class PaseoWatchStore {
     public func closeTimeline(agentId: String, serverId: String? = nil) {
         let identity = HostResourceID(serverId: serverId, resourceId: agentId)
         guard activeAgentID == identity else { return }
-        markAgentSeen(identity)
         activeAgentID = nil
         olderRequest = nil
         isLoadingOlderMessages = false
@@ -478,8 +480,7 @@ public final class PaseoWatchStore {
                 throw GatewayHTTPClient.ClientError.invalidResponse
             }
             if snapshotTask != nil { archivedDuringSnapshot.insert(identity) }
-            markAgentSeen(identity)
-            entries.removeAll { $0.hostID == identity }
+                entries.removeAll { $0.hostID == identity }
             timelineCache.removeValue(forKey: identity)
             timelineRecency.removeAll { $0 == identity }
             permissions.removeAll { $0.id.hostID == identity }
@@ -543,7 +544,6 @@ public final class PaseoWatchStore {
             state = .failed(message: "Gateway returned an invalid snapshot.")
             return
         }
-        let previouslyRunning = Set(entries.filter(\.isRunning).map(\.hostID))
         let updated: [AgentSummary] = agents.compactMap(\.object).compactMap { entry in
             guard let agent = entry["agent"]?.object, let id = agent["id"]?.string else { return nil }
             let host = entry["serverId"]?.string
@@ -551,19 +551,8 @@ public final class PaseoWatchStore {
             let project = entry["project"]?.object
             return summary(agent, workspace: project?["workspaceName"]?.string,
                            serverId: host, hostLabel: entry["hostLabel"]?.string, projectName: project?["projectName"]?.string,
-                           branch: project?["branch"]?.string)
-        }
-        for agent in updated where !agent.isRunning {
-            let id = agent.hostID
-            let hasNewUpdate = if let seen = lastSeenAt[id.storageKey] ?? (id.serverId == serverID ? lastSeenAt[id.resourceId] : nil),
-                                  let timestamp = agent.updatedAt {
-                timestamp.timeIntervalSince1970 > seen
-            } else {
-                false
-            }
-            guard previouslyRunning.contains(id) || hasNewUpdate else { continue }
-            if activeAgentID == id { markAgentSeen(id, updatedAt: agent.updatedAt) }
-            else { unreadCompletedAgentIDs.insert(id) }
+                           branch: project?["branch"]?.string, pinnedAt: parseDate(project?["pinnedAt"]?.string),
+                           workspaceStatus: project?["workspaceStatus"]?.string)
         }
         entries = updated
         onlineHostCount = payload["hosts"]?.array?.filter { $0.object?["online"] == .bool(true) }.count ?? 1
@@ -645,24 +634,31 @@ public final class PaseoWatchStore {
     private func updateAgentStatus(_ status: String?, agentId: HostResourceID) {
         guard let status, let index = entries.firstIndex(where: { $0.hostID == agentId }),
               entries[index].status != status else { return }
-        let agent = entries[index]
-        entries[index] = AgentSummary(id: agent.id, title: agent.title, status: status, workspace: agent.workspace,
-                                      provider: agent.provider, activityAt: agent.activityAt, updatedAt: agent.updatedAt,
-                                      serverId: agent.serverId, hostLabel: agent.hostLabel, projectName: agent.projectName,
-                                      workspaceId: agent.workspaceId, cwd: agent.cwd, branch: agent.branch)
-        if agent.isRunning, !entries[index].isRunning { markAgentSeen(agentId) }
+        entries[index] = replacing(entries[index], status: status)
+    }
+
+    private func replacing(_ agent: AgentSummary, status: String? = nil,
+                           requiresAttention: Bool? = nil) -> AgentSummary {
+        AgentSummary(id: agent.id, title: agent.title, status: status ?? agent.status, workspace: agent.workspace,
+                     provider: agent.provider, activityAt: agent.activityAt, updatedAt: agent.updatedAt,
+                     serverId: agent.serverId, hostLabel: agent.hostLabel, projectName: agent.projectName,
+                     workspaceId: agent.workspaceId, cwd: agent.cwd, branch: agent.branch,
+                     pinnedAt: agent.pinnedAt, workspaceStatus: agent.workspaceStatus, requiresAttention: requiresAttention ?? agent.requiresAttention,
+                     attentionReason: agent.attentionReason)
+    }
+
+    private func parseDate(_ value: String?) -> Date? {
+        guard let value else { return nil }
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
+            ?? (try? Date.ISO8601FormatStyle().parse(value))
     }
 
     private func summary(_ agent: PaseoWireMessages.Object, workspace: String?, fallbackDate: Date? = nil,
                          serverId: String? = nil, hostLabel: String? = nil, projectName: String? = nil,
-                         branch: String? = nil) -> AgentSummary? {
+                         branch: String? = nil, pinnedAt: Date? = nil, workspaceStatus: String? = nil) -> AgentSummary? {
         guard let id = agent["id"]?.string, !id.isEmpty else { return nil }
         let provider = agent["provider"]?.string
-        func date(_ key: String) -> Date? {
-            guard let value = agent[key]?.string else { return nil }
-            return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value))
-                ?? (try? Date.ISO8601FormatStyle().parse(value))
-        }
+        func date(_ key: String) -> Date? { parseDate(agent[key]?.string) }
         let updated = date("updatedAt")
         let activity = [updated, date("lastUserMessageAt"), date("createdAt")].compactMap { $0 }.max()
         return AgentSummary(
@@ -671,7 +667,9 @@ public final class PaseoWatchStore {
             workspace: workspace,
             provider: provider, activityAt: activity ?? fallbackDate, updatedAt: updated,
             serverId: serverId, hostLabel: hostLabel, projectName: projectName,
-            workspaceId: agent["workspaceId"]?.string, cwd: agent["cwd"]?.string, branch: branch
+            workspaceId: agent["workspaceId"]?.string, cwd: agent["cwd"]?.string, branch: branch,
+            pinnedAt: pinnedAt, workspaceStatus: workspaceStatus, requiresAttention: agent["requiresAttention"] == .bool(true),
+            attentionReason: agent["attentionReason"]?.string
         )
     }
 
