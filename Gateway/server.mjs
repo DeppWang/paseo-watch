@@ -81,7 +81,12 @@ function hostSession({ send, close, discover, requestTimeout }) {
     const previous = agents.get(id);
     const currentBranch = project?.checkout?.currentBranch;
     const branch = typeof currentBranch === 'string' ? currentBranch.trim() || undefined : undefined;
+    const rawParent = agent.labels?.['paseo.parent-agent-id'];
+    const parentAgentId = typeof rawParent === 'string' && rawParent.trim()
+      ? rawParent.trim()
+      : (agent.labels ? null : (previous?.parentAgentId ?? null));
     agents.set(id, {
+      parentAgentId,
       agent: { requiresAttention: Boolean(agent.requiresAttention), attentionReason: agent.attentionReason ?? null,
         attentionTimestamp: agent.attentionTimestamp ?? null, id, title, provider, status, cwd, workspaceId: workspaceId ?? previous?.agent.workspaceId, updatedAt, createdAt, lastUserMessageAt },
       project: project ? { projectName: project.projectName, workspaceName: project.workspaceName, branch } : previous?.project,
@@ -107,7 +112,7 @@ function hostSession({ send, close, discover, requestTimeout }) {
           bootstrapID = randomUUID();
           send({ type: 'session', message: {
             type: 'fetch_agents_request', requestId: bootstrapID, scope: 'active',
-            order: 'updated_at', page: { limit: 100 }, filter: { excludeSubagents: true }, subscribe: {},
+            order: 'updated_at', page: { limit: 200 }, subscribe: {},
           } });
           workspaceBootstrapID = randomUUID();
           send({ type: 'session', message: {
@@ -382,7 +387,12 @@ function daemonClient({ daemonURL, auth, requestTimeout, webSocketFactory }) {
       const activity = agent => Math.max(0, ...[agent.updatedAt, agent.createdAt, agent.lastUserMessageAt]
         .map(value => Date.parse(value)).filter(Number.isFinite));
       const priority = row => Number(waiting.has(key(row.serverId, row.agent.id)));
-      const agents = collect('agents').map(row => ({
+      const isNestedSubagent = row => {
+        if (!row.parentAgentId) return false;
+        const parent = select(row.serverId).agents.get(row.parentAgentId);
+        return Boolean(parent && parent.agent.workspaceId && parent.agent.workspaceId === row.agent.workspaceId);
+      };
+      const agents = collect('agents').filter(row => !isNestedSubagent(row)).map(({ parentAgentId: _, ...row }) => ({
         ...row, project: { ...row.project,
           pinnedAt: null, workspaceStatus: null, ...select(row.serverId).workspaceState.get(row.agent.workspaceId) },
       })).sort((a, b) => priority(b) - priority(a) ||

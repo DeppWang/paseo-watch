@@ -39,14 +39,15 @@ function respond(packet, requests, send, top) {
       send('rpc_error', { requestId, error: 'unsupported' });
       break;
     case 'fetch_agents_request':
-      assert.deepEqual(message.filter, { excludeSubagents: true });
       send('fetch_agents_response', { requestId, entries: [
         { agent: agent('a', '2026-01-01T00:00:00Z', [{ id: 'p1', name: 'Shell' }]),
           project: { projectName: 'Shared', checkout: { currentBranch: 'main' } } },
         { agent: agent('b', '2026-01-02T00:00:00Z'),
           project: { projectName: 'Other', checkout: { currentBranch: ' ' } } },
+        { agent: { ...agent('nested-sub', '2026-01-04T00:00:00Z'), status: 'closed', labels: { 'paseo.parent-agent-id': 'a' } },
+          project: { projectName: 'Shared' } },
       ] });
-      send('agent_update', { kind: 'upsert', agent: agent('c', '2026-01-03T00:00:00Z') });
+      send('agent_update', { kind: 'upsert', agent: { ...agent('c', '2026-01-03T00:00:00Z'), workspaceId: 'ws-handoff', status: 'closed', labels: { 'paseo.parent-agent-id': 'a' } } });
       break;
     case 'clear_agent_attention':
       send('clear_agent_attention_response', { requestId, agentId, agents: [] });
@@ -237,7 +238,7 @@ test('authenticated gateway routes with a mock WebSocket daemon', async t => {
     assert.equal(mock.requests[0].auth.kind, 'localCredential');
     assert.equal(mock.requests[0].capabilities.all_providers, true);
     assert.deepEqual(mock.requests[1].subscribe, {});
-    assert.equal(mock.requests[1].page.limit, 100);
+    assert.equal(mock.requests[1].page.limit, 200);
   });
   await t.test('workspaces', async () => {
     assert.equal((await call('workspaces')).workspaces[0].id, 'w');
